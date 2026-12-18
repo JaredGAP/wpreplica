@@ -6,10 +6,9 @@
  * Security & correctness invariants:
  * - Operates on raw UTF-8 Buffer byte offsets (PHP `s:N` counts UTF-8 bytes).
  * - Validates strict integer counts, bounds, and recursion depth (prevents rewind DoS).
- * - Requires exact full-payload consumption (`offset === buf.length`) so plain text
- *   starting with `d:...;` or `i:...;` is never corrupted.
+ * - Requires exact full-payload consumption (`offset === buf.length`).
  * - Uses `Object.defineProperty` to prevent `__proto__` prototype mutation.
- * - Supports PHP 8.1+ Enums (`E:...`), circular references, and accurate `r:`/`R:` indexing.
+ * - Supports PHP 8.1+ Enums (`E:...`), nested circular references, and accurate `r:`/`R:` indexing.
  */
 
 const MAX_DEPTH = 128;
@@ -51,6 +50,7 @@ export function phpUnserialize(input) {
 
   let offset = 0;
   const refs = [null]; // 1-indexed PHP reference table
+  const referencedSlots = new Set();
 
   function readUntil(byteChar) {
     const idx = buf.indexOf(byteChar, offset);
@@ -83,6 +83,14 @@ export function phpUnserialize(input) {
     offset = end;
     expectChar('"');
     return str;
+  }
+
+  function parseKey(depth) {
+    const key = parseValue(false, depth);
+    if (typeof key !== 'number' && typeof key !== 'string') {
+      throw new SyntaxError(`Invalid PHP array/object key type "${typeof key}" at byte ${offset}`);
+    }
+    return key;
   }
 
   function defineSafeProp(target, key, val) {
@@ -137,7 +145,7 @@ export function phpUnserialize(input) {
           throw new SyntaxError(`Invalid integer token "${raw}" at byte ${offset}`);
         }
         const num = Number(raw);
-        const val = Number.isSafeInteger(num) ? num : raw; // preserve precision for 64-bit ints
+        const val = Number.isSafeInteger(num) ? num : raw;
         if (refIdx !== null) refs[refIdx] = val;
         return val;
       }
@@ -164,7 +172,6 @@ export function phpUnserialize(input) {
         return val;
       }
       case 'E': {
-        // PHP 8.1+ backed/unit enum: E:<len>:"ClassName:CaseName";
         expectChar(':');
         const enumSpec = parseStringPayload();
         expectChar(';');
@@ -178,26 +185,24 @@ export function phpUnserialize(input) {
         const count = parseStrictNonNegativeInt(rawCount, 'array length', offset);
         expectChar('{');
 
-        // Pre-allocate object container in reference table to support circular self-references
+        // Pre-allocate object container in reference table to preserve identity across nested circular refs
         const container = {};
         if (refIdx !== null) refs[refIdx] = container;
 
         let isSequential = true;
-        let hasSelfRef = false;
         const orderedValues = [];
 
         for (let i = 0; i < count; i += 1) {
-          const key = parseValue(false, depth + 1);
+          const key = parseKey(depth + 1);
           const val = parseValue(true, depth + 1);
           if (key !== i) isSequential = false;
-          if (val === container) hasSelfRef = true;
           orderedValues.push(val);
           defineSafeProp(container, key, val);
         }
         expectChar('}');
 
-        // Convert to JS Array only when sequential AND no inner ref already bound to `container`
-        if (isSequential && !hasSelfRef) {
+        // Convert to JS Array ONLY when sequential AND no inner/nested ref bound to `refIdx`
+        if (isSequential && (refIdx === null || !referencedSlots.has(refIdx))) {
           if (refIdx !== null) refs[refIdx] = orderedValues;
           return orderedValues;
         }
@@ -215,7 +220,7 @@ export function phpUnserialize(input) {
         if (refIdx !== null) refs[refIdx] = obj;
 
         for (let i = 0; i < propCount; i += 1) {
-          const key = parseValue(false, depth + 1);
+          const key = parseKey(depth + 1);
           const val = parseValue(true, depth + 1);
           defineSafeProp(obj, key, val);
         }
@@ -245,9 +250,10 @@ export function phpUnserialize(input) {
         expectChar(':');
         const rawTarget = readUntil(0x3b /* ; */);
         const target = parseStrictNonNegativeInt(rawTarget, 'reference index', offset);
-        if (target < 1 || target >= refs.length) {
-          throw new RangeError(`Invalid PHP reference index ${target} (table size ${refs.length - 1})`);
+        if (target < 1 || target >= refs.length || refs[target] === undefined) {
+          throw new RangeError(`Invalid or uninitialized PHP reference index ${target}`);
         }
+        referencedSlots.add(target);
         const resolved = refs[target];
         if (refIdx !== null) refs[refIdx] = resolved;
         return resolved;

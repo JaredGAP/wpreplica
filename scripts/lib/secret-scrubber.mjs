@@ -1,15 +1,12 @@
 /**
- * Recursive secret & credential redactor with cycle detection, array propagation,
- * and zero false positives on technical metadata fields (e.g. `passwordAlgo`,
- * `passwordPresent`, `designTokens`, `colorTokens`, `bypassCache`).
+ * Recursive secret & credential redactor with camelCase normalization, cycle detection,
+ * nested array/object subtree propagation, and zero false positives on non-secret metadata.
  */
 
-// Explicit metadata keys that contain words like "password" or "token" but hold non-secret metadata
 const SAFE_METADATA_KEYS = new Set([
   'passwordalgo',
   'passwordpresent',
   'passwordresetrequired',
-  'passwordreseturl',
   'passwordprotected',
   'designtokens',
   'colortokens',
@@ -28,25 +25,24 @@ const SAFE_METADATA_KEYS = new Set([
 
 const SENSITIVE_KEY_PATTERN = new RegExp(
   [
-    // Explicit password/pwd/pass keys (separated or exact, avoiding `passRate`/`bypass*`)
-    '(?:^|[_-])(?:pass(?:word|wd)?|pwd)(?:$|[_-])',
-    '(?:db|ftp|sftp|smtp|wp|mail|admin|user|mysql|redis|proxy)_?pass(?:word|wd)?$',
-    '^db_user$',
-    // Secrets, tokens, private/api/auth keys & WP salts
-    '(?:^|[_-])secret(?:s)?(?:$|[_-])',
+    // Explicit password / pwd / passphrase / pass / prikey keys (post camelCase->snake_case split)
+    '(?:^|[_-])(?:pass(?:word|wd|phrase)?|pwd|prikey|db_user)(?:$|[_-])',
+    '(?:^|[_-])secret(?:s|sha256)?(?:$|[_-])',
     '(?:^|[_-])(?:api|access|private|encryption|signing|license|consumer|webhook|transaction|auth|nonce|secure_auth|logged_in)[_-]?(?:key|keys|token|tokens|salt|secret|signature|code)(?:$|[_-])',
-    '(?:^|[_-])salt$',
-    '(?:^|[_-])(?:access|refresh|id|bearer|oauth|session|csrf|auth)[_-]?token(?:s)?(?:$|[_-])',
+    '(?:^|[_-])(?:key|salt)$',
+    '(?:^|[_-])(?:access|refresh|id|bearer|oauth|session|csrf|auth|reset|github|gitlab|slack|stripe|openai|anthropic|gemini)[_-]?token(?:s)?(?:$|[_-])',
     '^token$',
-    // Payment gateway secrets (Redsys, PayPal, Stripe, etc.)
-    '(?:^|[_-])(?:clave256|clave|stripe_sk|api_signature)(?:$|[_-])'
+    '(?:^|[_-])(?:clave(?:256|sha256)?|stripe_sk|api_signature)(?:$|[_-])'
   ].join('|'),
   'i'
 );
 
 const SECRET_VALUE_PATTERNS = [
-  // Credentials embedded inside URLs: protocol://user:password@host (handles `@` inside passwords; ignores already-redacted)
-  { pattern: /\b([a-z][a-z0-9+.-]*:\/\/[^:\s/@]+):(?!\[REDACTED\]@)([^\s/]+)@([^\s/@]+)/gi, replace: '$1:[REDACTED]@$3' },
+  // Credentials embedded inside URLs: supports user:pass@host AND password-only redis://:pass@host
+  {
+    pattern: /(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/[^:\s/?#@]*):(?!\[REDACTED\]@)([^\s/?#]+)@([^\s/?#@]+)/gi,
+    replace: '$1:[REDACTED]@$3'
+  },
   // Stripe live/test/restricted/webhook secrets
   { pattern: /\b((?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,})\b/g, replace: '[REDACTED_STRIPE_KEY]' },
   { pattern: /\b(whsec_[A-Za-z0-9]{16,})\b/g, replace: '[REDACTED_WEBHOOK_SECRET]' },
@@ -54,12 +50,14 @@ const SECRET_VALUE_PATTERNS = [
   { pattern: /\b((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, replace: '[REDACTED_GITHUB_TOKEN]' },
   // AWS access keys
   { pattern: /\b(AKIA[0-9A-Z]{16})\b/g, replace: '[REDACTED_AWS_KEY]' },
-  // SendGrid / Resend API keys
+  // SendGrid / Resend API keys (Resend uses alphanumeric tokens without snake_case words)
   { pattern: /\b(SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})\b/g, replace: '[REDACTED_SENDGRID_KEY]' },
-  { pattern: /\b(re_[A-Za-z0-9_]{16,})\b/g, replace: '[REDACTED_RESEND_KEY]' },
-  // HTTP Authorization headers (ignores already-redacted)
-  { pattern: /\b(Bearer\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{16,})\b/gi, replace: 'Bearer [REDACTED]' },
-  { pattern: /\b(Basic\s+(?!\[REDACTED\])[A-Za-z0-9+/=]{12,})\b/gi, replace: 'Basic [REDACTED]' },
+  { pattern: /\b(re_[A-Za-z0-9]{20,})\b/g, replace: '[REDACTED_RESEND_KEY]' },
+  // Raw JWT tokens (catches standalone JWTs or trailing JWT after `[REDACTED]`)
+  { pattern: /\b(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g, replace: '[REDACTED_JWT]' },
+  // HTTP Authorization headers (handles Base64 `=` padding cleanly without trailing `\b`)
+  { pattern: /\bBearer\s+(?!\[REDACTED\](?=$|[\s"'`,;)}\]]))[A-Za-z0-9._~+/=-]{12,}(?=$|[\s"'`,;)}\]])/gi, replace: 'Bearer [REDACTED]' },
+  { pattern: /\bBasic\s+(?!\[REDACTED\](?=$|[\s"'`,;)}\]]))[A-Za-z0-9+/=]{12,}(?=$|[\s"'`,;)}\]])/gi, replace: 'Basic [REDACTED]' },
   // Private PEM blocks (bounded to prevent polynomial backtracking)
   { pattern: /-----BEGIN [A-Z0-9 ]{1,40}PRIVATE KEY-----[\s\S]{1,16384}?-----END [A-Z0-9 ]{1,40}PRIVATE KEY-----/g, replace: '[REDACTED_PRIVATE_KEY]' }
 ];
@@ -68,9 +66,11 @@ const EXACT_REDACTED_MARKER = /^\[REDACTED(?:_[A-Z0-9_]+)?\]$/;
 
 export function isSensitiveKey(key) {
   if (typeof key !== 'string' || key.length === 0) return false;
-  const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, '');
-  if (SAFE_METADATA_KEYS.has(normalized)) return false;
-  return SENSITIVE_KEY_PATTERN.test(key);
+  const compact = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (SAFE_METADATA_KEYS.has(compact)) return false;
+  // Split camelCase / PascalCase into snake_case so `secretKey`, `clientSecret`, `awsSecretAccessKey` match cleanly
+  const snake = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2');
+  return SENSITIVE_KEY_PATTERN.test(snake);
 }
 
 export function scrubString(input) {
@@ -82,16 +82,14 @@ export function scrubString(input) {
   return result;
 }
 
-export function scrubSecrets(value, parentKey = '', seen = new WeakSet()) {
+export function scrubSecrets(value, parentKey = '', seen = new WeakSet(), inSensitiveSubtree = false) {
   if (value === null || value === undefined) return value;
 
-  if (isSensitiveKey(parentKey)) {
-    if (typeof value === 'boolean' || typeof value === 'number') {
-      return value;
-    }
-    if (typeof value === 'string') {
-      return value.length === 0 ? '' : '[REDACTED]';
-    }
+  const sensitiveHere = inSensitiveSubtree || isSensitiveKey(parentKey);
+  if (sensitiveHere) {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'number') return '[REDACTED]';
+    if (typeof value === 'string') return value.length === 0 ? '' : '[REDACTED]';
   }
 
   if (typeof value === 'string') {
@@ -108,13 +106,12 @@ export function scrubSecrets(value, parentKey = '', seen = new WeakSet()) {
   seen.add(value);
 
   if (Array.isArray(value)) {
-    // Propagate parentKey so `{ api_keys: ['raw1', 'raw2'] }` is redacted cleanly
-    return value.map((item) => scrubSecrets(item, parentKey, seen));
+    return value.map((item) => scrubSecrets(item, parentKey, seen, sensitiveHere));
   }
 
   const clean = {};
   for (const [k, v] of Object.entries(value)) {
-    clean[k] = scrubSecrets(v, k, seen);
+    clean[k] = scrubSecrets(v, k, seen, sensitiveHere);
   }
   return clean;
 }
@@ -135,11 +132,17 @@ export function assertNoRawSecrets(obj) {
   const violations = [];
   const seen = new WeakSet();
 
-  function inspect(node, keyPath, parentKey) {
+  function inspect(node, keyPath, parentKey, inSensitiveSubtree) {
     if (node === null || node === undefined) return;
+    const sensitiveHere = inSensitiveSubtree || isSensitiveKey(parentKey);
+
+    if (typeof node === 'number' && sensitiveHere) {
+      violations.push(keyPath || parentKey);
+      return;
+    }
 
     if (typeof node === 'string') {
-      if (isSensitiveKey(parentKey) && node !== '' && !EXACT_REDACTED_MARKER.test(node)) {
+      if (sensitiveHere && node !== '' && !EXACT_REDACTED_MARKER.test(node)) {
         violations.push(keyPath || parentKey);
         return;
       }
@@ -155,18 +158,18 @@ export function assertNoRawSecrets(obj) {
 
     if (Array.isArray(node)) {
       for (let i = 0; i < node.length; i += 1) {
-        inspect(node[i], `${keyPath}[${i}]`, parentKey);
+        inspect(node[i], `${keyPath}[${i}]`, parentKey, sensitiveHere);
       }
       return;
     }
 
     for (const [k, v] of Object.entries(node)) {
       const nextPath = keyPath ? `${keyPath}.${k}` : k;
-      inspect(v, nextPath, k);
+      inspect(v, nextPath, k, sensitiveHere);
     }
   }
 
-  inspect(obj, '', '');
+  inspect(obj, '', '', false);
   if (violations.length > 0) {
     throw new Error(`Security guardrail violation: unredacted secret(s) detected in: ${violations.join(', ')}`);
   }

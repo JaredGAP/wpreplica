@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import pixelmatch from 'pixelmatch';
 import { PNG } from 'pngjs';
-import { isMainEntrypoint, loadPlaywright, requireFlagValue } from './lib/cli-utils.mjs';
+import { isMainEntrypoint, loadPlaywright, normalizeRouteList, parseStrictInt, requireFlagValue } from './lib/cli-utils.mjs';
 import { scrubString } from './lib/secret-scrubber.mjs';
 
 export const VIEWPORTS = [
@@ -27,51 +27,65 @@ export const VIEWPORTS = [
 ];
 
 /**
- * Pads shorter canvas with an opaque high-contrast magenta sentinel (255,0,255,255)
- * instead of white/transparent (pixelmatch blends alpha=0 over white) so missing
- * white-background page sections CANNOT hide as 0-diff pixels!
+ * Exact, sentinel-free PNG comparison:
+ * - Compares the exact overlapping `(minW, minH)` region with `pixelmatch`.
+ * - Deterministically marks EVERY pixel outside `(minW, minH)` in the `(maxW, maxH)`
+ *   bounding canvas as a 100% diff pixel (bright red in `diffPngBuffer`).
+ * Zero padding-color collisions — works identically on white, black, and `#FF00FF` pages,
+ * and handles differing widths AND heights without inflating similarity!
  */
-function padPngToCanvas(png, targetWidth, targetHeight) {
-  if (png.width === targetWidth && png.height === targetHeight) return png;
-  const out = new PNG({ width: targetWidth, height: targetHeight });
-  for (let i = 0; i < out.data.length; i += 4) {
-    out.data[i] = 255;
-    out.data[i + 1] = 0;
-    out.data[i + 2] = 255;
-    out.data[i + 3] = 255;
-  }
-  PNG.bitblt(png, out, 0, 0, png.width, png.height, 0, 0);
-  return out;
-}
-
 export function comparePngBuffers(livePngBuffer, localPngBuffer, { threshold = 0.12 } = {}) {
   const imgA = PNG.sync.read(livePngBuffer);
   const imgB = PNG.sync.read(localPngBuffer);
 
-  const width = Math.max(imgA.width, imgB.width);
-  const height = Math.max(imgA.height, imgB.height);
+  const minW = Math.min(imgA.width, imgB.width);
+  const minH = Math.min(imgA.height, imgB.height);
+  const maxW = Math.max(imgA.width, imgB.width);
+  const maxH = Math.max(imgA.height, imgB.height);
 
-  const normA = padPngToCanvas(imgA, width, height);
-  const normB = padPngToCanvas(imgB, width, height);
-  const diff = new PNG({ width, height });
+  const cropA = new PNG({ width: minW, height: minH });
+  const cropB = new PNG({ width: minW, height: minH });
+  const cropDiff = new PNG({ width: minW, height: minH });
 
-  const diffPixels = pixelmatch(normA.data, normB.data, diff.data, width, height, {
-    threshold,
-    includeAA: false
-  });
-  const totalPixels = width * height;
+  if (minW > 0 && minH > 0) {
+    PNG.bitblt(imgA, cropA, 0, 0, minW, minH, 0, 0);
+    PNG.bitblt(imgB, cropB, 0, 0, minW, minH, 0, 0);
+  }
+
+  const overlapDiffPixels = (minW > 0 && minH > 0)
+    ? pixelmatch(cropA.data, cropB.data, cropDiff.data, minW, minH, { threshold, includeAA: false })
+    : 0;
+
+  const totalPixels = maxW * maxH;
+  const overlapPixels = minW * minH;
+  const nonOverlapPixels = totalPixels - overlapPixels;
+  const diffPixels = overlapDiffPixels + nonOverlapPixels;
+
+  // Build full (maxW x maxH) diff PNG highlighting every non-overlapping pixel in red
+  const fullDiff = new PNG({ width: maxW, height: maxH });
+  for (let i = 0; i < fullDiff.data.length; i += 4) {
+    fullDiff.data[i] = 255;
+    fullDiff.data[i + 1] = 0;
+    fullDiff.data[i + 2] = 0;
+    fullDiff.data[i + 3] = 255;
+  }
+  if (minW > 0 && minH > 0) {
+    PNG.bitblt(cropDiff, fullDiff, 0, 0, minW, minH, 0, 0);
+  }
+
   const similarityPercent = totalPixels === 0
     ? 0
     : Number((((totalPixels - diffPixels) / totalPixels) * 100).toFixed(2));
 
   return {
-    width,
-    height,
+    width: maxW,
+    height: maxH,
+    widthDeltaPx: Math.abs(imgA.width - imgB.width),
     heightDeltaPx: Math.abs(imgA.height - imgB.height),
     diffPixels,
     totalPixels,
     similarityPercent,
-    diffPngBuffer: PNG.sync.write(diff)
+    diffPngBuffer: PNG.sync.write(fullDiff)
   };
 }
 
@@ -120,16 +134,20 @@ export function evaluateParityRubric(
 
   for (const r of results || []) {
     routesSet.add(r.route);
-    if (r.similarityPercent < minObservedSimilarity) {
-      minObservedSimilarity = r.similarityPercent;
+    const sim = Number.isFinite(r.similarityPercent) ? r.similarityPercent : 0;
+    if (sim < minObservedSimilarity) {
+      minObservedSimilarity = sim;
     }
 
-    const consoleCount = (r.localAudit.consoleErrors?.length || 0) + (r.localAudit.pageErrors?.length || 0);
-    const brokenCount =
-      (r.localAudit.brokenImages?.length || 0) +
-      (r.localAudit.httpFailures?.length || 0) +
-      (r.localAudit.failedRequests?.length || 0);
-    const overflow = r.localAudit.horizontalOverflowPx || 0;
+    const consoleErrs = r.localAudit?.consoleErrors || [];
+    const pageErrs = r.localAudit?.pageErrors || [];
+    const brokenImgs = r.localAudit?.brokenImages || [];
+    const httpFails = r.localAudit?.httpFailures || [];
+    const failedReqs = r.localAudit?.failedRequests || [];
+    const overflow = r.localAudit?.horizontalOverflowPx || 0;
+
+    const consoleCount = consoleErrs.length + pageErrs.length;
+    const brokenCount = brokenImgs.length + httpFails.length + failedReqs.length;
 
     totalConsoleErrors += consoleCount;
     totalBrokenAssets += brokenCount;
@@ -144,10 +162,10 @@ export function evaluateParityRubric(
         route: r.route,
         viewport: r.viewport,
         category: 'console-error',
-        description: `Detected ${r.localAudit.consoleErrors.length} console errors and ${r.localAudit.pageErrors.length} uncaught page errors.`,
+        description: `Detected ${consoleErrs.length} console error(s) and ${pageErrs.length} uncaught page error(s).`,
         evidence: {
-          consoleErrors: r.localAudit.consoleErrors.slice(0, 5),
-          pageErrors: r.localAudit.pageErrors.slice(0, 5)
+          consoleErrors: consoleErrs.slice(0, 5),
+          pageErrors: pageErrs.slice(0, 5)
         },
         remediation: 'Resolve all uncaught exceptions and runtime console errors on the route.'
       });
@@ -161,17 +179,17 @@ export function evaluateParityRubric(
         route: r.route,
         viewport: r.viewport,
         category: 'broken-asset',
-        description: `Found ${r.localAudit.brokenImages.length} broken images, ${r.localAudit.httpFailures.length} HTTP >= 400 assets, and ${r.localAudit.failedRequests?.length || 0} failed network requests.`,
+        description: `Found ${brokenImgs.length} broken image(s), ${httpFails.length} HTTP >= 400 asset(s), and ${failedReqs.length} failed network request(s).`,
         evidence: {
-          brokenImages: r.localAudit.brokenImages.slice(0, 10),
-          httpFailures: r.localAudit.httpFailures.slice(0, 10),
-          failedRequests: (r.localAudit.failedRequests || []).slice(0, 10)
+          brokenImages: brokenImgs.slice(0, 10),
+          httpFailures: httpFails.slice(0, 10),
+          failedRequests: failedReqs.slice(0, 10)
         },
         remediation: 'Verify migrated media paths and API routes return HTTP 200 and valid image binaries.'
       });
     }
 
-    if (r.similarityPercent < minSimilarity) {
+    if (!Number.isFinite(r.similarityPercent) || sim < minSimilarity) {
       defects.push({
         id: nextId(),
         severity: 'high',
@@ -179,7 +197,7 @@ export function evaluateParityRubric(
         route: r.route,
         viewport: r.viewport,
         category: 'visual-parity',
-        description: `Visual similarity ${r.similarityPercent}% is below required threshold ${minSimilarity}% (height delta: ${r.heightDeltaPx}px).`,
+        description: `Visual similarity ${Number.isFinite(r.similarityPercent) ? `${sim}%` : 'NaN'} is below required threshold ${minSimilarity}% (height delta: ${r.heightDeltaPx ?? 0}px).`,
         evidence: {
           liveScreenshot: r.screenshots?.live || null,
           localScreenshot: r.screenshots?.local || null,
@@ -203,13 +221,15 @@ export function evaluateParityRubric(
       });
     }
 
-    // Font family parity check (compare live vs local primary computed fonts when available)
+    // Font family parity check (catches both font mismatches AND missing local <h1>)
     if (r.liveAudit?.fonts && r.localAudit?.fonts) {
       const liveBody = normalizePrimaryFont(r.liveAudit.fonts.bodyFont);
       const localBody = normalizePrimaryFont(r.localAudit.fonts.bodyFont);
       const liveH1 = normalizePrimaryFont(r.liveAudit.fonts.h1Font);
       const localH1 = normalizePrimaryFont(r.localAudit.fonts.h1Font);
-      if ((liveBody && localBody && liveBody !== localBody) || (liveH1 && localH1 && liveH1 !== localH1)) {
+      const bodyMismatch = Boolean(liveBody && localBody && liveBody !== localBody);
+      const h1Mismatch = Boolean(liveH1 && (!localH1 || liveH1 !== localH1));
+      if (bodyMismatch || h1Mismatch) {
         defects.push({
           id: nextId(),
           severity: 'high',
@@ -217,14 +237,14 @@ export function evaluateParityRubric(
           route: r.route,
           viewport: r.viewport,
           category: 'font-drift',
-          description: `Primary typography mismatch (body: live "${liveBody}" vs local "${localBody}"; h1: live "${liveH1}" vs local "${localH1}").`,
+          description: `Primary typography mismatch (body: live "${liveBody}" vs local "${localBody}"; h1: live "${liveH1}" vs local "${localH1 ?? 'missing'}").`,
           evidence: { liveFonts: r.liveAudit.fonts, localFonts: r.localAudit.fonts },
-          remediation: 'Load and apply the exact extracted web font families from design-tokens.json.'
+          remediation: 'Load and apply the exact extracted web font families from design-tokens.json and ensure heading hierarchy matches live site.'
         });
       }
     }
 
-    if ((r.localAudit.stuckInvisibleCount || 0) > 0) {
+    if ((r.localAudit?.stuckInvisibleCount || 0) > 0) {
       defects.push({
         id: nextId(),
         severity: 'high',
@@ -270,10 +290,10 @@ async function auditSingleUrl(context, url, viewport, maskSelectors) {
     const failedRequests = [];
 
     page.on('console', (msg) => {
-      if (msg.type() === 'error') consoleErrors.push(msg.text());
+      if (msg.type() === 'error') consoleErrors.push(scrubString(msg.text()));
     });
     page.on('pageerror', (err) => {
-      pageErrors.push(err.message);
+      pageErrors.push(scrubString(err.message));
     });
     page.on('response', (res) => {
       if (res.status() >= 400) {
@@ -336,12 +356,17 @@ async function auditSingleUrl(context, url, viewport, maskSelectors) {
     }
 
     const domAudit = await page.evaluate(() => {
+      const isEffectivelyHidden = (el) => {
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+          const cs = getComputedStyle(cur);
+          if (cs.display === 'none' || cs.visibility === 'hidden') return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      };
       const brokenImages = Array.from(document.querySelectorAll('img'))
-        .filter((img) => {
-          const cs = getComputedStyle(img);
-          if (cs.display === 'none' || cs.visibility === 'hidden') return false;
-          return !img.complete || img.naturalWidth === 0;
-        })
+        .filter((img) => !isEffectivelyHidden(img) && (!img.complete || img.naturalWidth === 0))
         .map((img) => img.currentSrc || img.src || '(empty src)');
 
       const horizontalOverflowPx = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
@@ -363,6 +388,7 @@ async function auditSingleUrl(context, url, viewport, maskSelectors) {
       screenshot,
       audit: {
         ...domAudit,
+        brokenImages: domAudit.brokenImages.map((u) => scrubString(u)),
         stuckInvisibleCount,
         consoleErrors,
         pageErrors,
@@ -400,9 +426,9 @@ function parseArgs(argv) {
     else if (a === '--route') { args.routes.push(requireFlagValue(argv, i, a)); i += 1; }
     else if (a === '--out') { args.out = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--verdict-out') { args.verdictOut = requireFlagValue(argv, i, a); i += 1; }
-    else if (a === '--phase') { args.phase = Number.parseInt(requireFlagValue(argv, i, a), 10); i += 1; }
+    else if (a === '--phase') { args.phase = parseStrictInt(requireFlagValue(argv, i, a), '--phase', { min: 0, max: 9 }); i += 1; }
     else if (a === '--batch') { args.batchId = requireFlagValue(argv, i, a); i += 1; }
-    else if (a === '--cycle') { args.cycle = Number.parseInt(requireFlagValue(argv, i, a), 10); i += 1; }
+    else if (a === '--cycle') { args.cycle = parseStrictInt(requireFlagValue(argv, i, a), '--cycle', { min: 1, max: 99 }); i += 1; }
     else if (a === '--min-similarity') {
       const val = Number.parseFloat(requireFlagValue(argv, i, a));
       if (!Number.isFinite(val) || val < 0 || val > 100) {
@@ -431,15 +457,18 @@ async function main() {
     process.exit(args.help ? 0 : 1);
   }
 
-  let routes = args.routes.length > 0 ? args.routes : ['/'];
+  let routes = normalizeRouteList(args.routes);
   if (args.routesFile) {
     if (!fs.existsSync(args.routesFile)) {
       throw new Error(`Routes file not found: ${args.routesFile}`);
     }
     const raw = JSON.parse(fs.readFileSync(args.routesFile, 'utf8'));
-    const list = Array.isArray(raw) ? raw : (raw.routes || []);
-    routes = list.map((r) => (typeof r === 'string' ? r : r?.route || r?.path)).filter(Boolean);
+    routes = normalizeRouteList([...normalizeRouteList(raw), ...routes]);
+    if (routes.length === 0) {
+      throw new Error(`Routes file ${args.routesFile} contains 0 routes.`);
+    }
   }
+  if (routes.length === 0) routes = ['/'];
 
   fs.mkdirSync(args.out, { recursive: true });
   const { chromium } = await loadPlaywright();

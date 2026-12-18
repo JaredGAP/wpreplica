@@ -41,9 +41,15 @@ test('deserializes sequential arrays, nested associative arrays, objects, and re
     enabled: true
   });
 
-  // Circular self-reference resolves cleanly without undefined
+  // Circular self-reference & nested circular reference inside sequential array preserve identity
   const circular = phpUnserialize('a:1:{s:4:"self";R:1;}');
   assert.equal(circular.self, circular);
+
+  const nestedCirc = phpUnserialize('a:1:{i:0;a:1:{s:6:"parent";R:1;}}');
+  assert.equal(nestedCirc['0'].parent, nestedCirc);
+
+  // Uninitialized self-ref must throw RangeError
+  assert.throws(() => phpUnserialize('r:1;'), RangeError);
 
   // Value reference `r:` allocates a reference slot so subsequent refs stay aligned
   const withR = phpUnserialize('a:3:{s:1:"a";O:3:"Foo":0:{}s:1:"b";r:2;s:1:"c";r:3;}');

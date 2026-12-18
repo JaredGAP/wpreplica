@@ -12,9 +12,11 @@ const ALLOWED_PLUGIN_JSON_KEYS = new Set([
 ]);
 
 test('all multi-harness manifests (plugin.json, .claude-plugin, gemini-extension, package.json bins, AGENTS.md) are valid and synced', () => {
-  // 1. Antigravity plugin.json
+  // 1. Antigravity plugin.json (strict schema + value types — wrong repository type breaks loading!)
   const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'plugin.json'), 'utf8'));
   assert.equal(manifest.name, 'wpreplica');
+  assert.equal(typeof manifest.repository, 'string', 'Antigravity plugin.json repository MUST be a plain URL string');
+  assert.ok(manifest.repository.startsWith('https://'));
   assert.ok(Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length <= 3);
   for (const key of Object.keys(manifest)) {
     assert.ok(ALLOWED_PLUGIN_JSON_KEYS.has(key), `Disallowed key in plugin.json: ${key}`);
@@ -58,15 +60,17 @@ test('all 5 agents and 7 skills have valid frontmatter and zero Antigravity-only
     const content = fs.readFileSync(path.join(REPO_ROOT, 'agents', file), 'utf8');
     assert.match(content, /^---\r?\nname:\s+wpreplica-/);
     assert.match(content, /^description:/m);
+    const fmMatch = content.match(/^---([\s\S]*?)---/);
+    const frontmatter = fmMatch ? fmMatch[1] : '';
+    // Root agents/*.md must NOT contain Antigravity-only frontmatter that breaks Claude Code / Gemini CLI
+    assert.equal(/\btools:/m.test(frontmatter), false, `${file} frontmatter must omit Antigravity-only tools: list for cross-harness compatibility`);
+    assert.equal(/\bmainAgent:/m.test(frontmatter), false, `${file} frontmatter must omit Antigravity-only mainAgent:`);
+    assert.equal(/\bcommandExecutionPolicy:/m.test(frontmatter), false, `${file} frontmatter must omit Antigravity-only commandExecutionPolicy:`);
+
     const body = content.replace(/^---[\s\S]*?---/, '');
     assert.equal(body.includes('Model: "flash"'), false, `${file} prose must not hardcode Model: "flash"`);
     assert.equal(body.includes('staged under the artifact references'), false, `${file} prose must stay harness-agnostic`);
   }
-
-  // Judge must omit patch/edit tools
-  const judgeMd = fs.readFileSync(path.join(REPO_ROOT, 'agents', 'wpreplica-judge.md'), 'utf8');
-  assert.equal(judgeMd.includes('replace_file_content'), false);
-  assert.equal(judgeMd.includes('multi_replace_file_content'), false);
 
   const expectedSkills = [
     'wpreplica', 'wp-ftp-forensics', 'wp-data-etl',

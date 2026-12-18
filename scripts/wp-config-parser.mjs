@@ -27,17 +27,23 @@ function stripPhpCommentsAndPreserveStrings(code) {
     const ch = code[i];
     const next = code[i + 1];
 
-    // Heredoc / Nowdoc: <<<EOT or <<<'EOT' or <<<"EOT"
+    // Heredoc / Nowdoc: <<<EOT or <<<'EOT' or <<<"EOT" (supports PHP 7.3+ flexible closing like `EOT);` or `EOT,`)
     if (ch === '<' && code.slice(i, i + 3) === '<<<') {
       const m = code.slice(i).match(/^<<<[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*\r?\n/);
       if (m) {
         const tag = m[2];
         const bodyStart = i + m[0].length;
-        const endRegex = new RegExp(`^[ \\t]*${tag};?(?:\\r?\\n|$)`, 'm');
+        const endRegex = new RegExp(`^[ \\t]*${tag}(?![A-Za-z0-9_])`, 'm');
         const rest = code.slice(bodyStart);
         const endMatch = endRegex.exec(rest);
-        out += '""';
-        i = endMatch ? bodyStart + endMatch.index + endMatch[0].length : len;
+        if (endMatch) {
+          const bodyText = rest.slice(0, endMatch.index).replace(/\r?\n$/, '');
+          out += JSON.stringify(bodyText);
+          i = bodyStart + endMatch.index + endMatch[0].length;
+        } else {
+          out += '""';
+          i = len;
+        }
         continue;
       }
     }
@@ -128,7 +134,49 @@ function parsePhpExpression(expr) {
   if (trimmed.startsWith('"') && trimmed.endsWith('"') && isSingleStringToken(trimmed, '"')) {
     return unescapeDoubleQuotedPhp(trimmed.slice(1, -1));
   }
+  // Simple PHP string literal concatenation (`'part1' . "part2"`)
+  const concatParts = splitTopLevelDotConcat(trimmed);
+  if (concatParts && concatParts.length > 1) {
+    const resolved = [];
+    let allStrings = true;
+    for (const part of concatParts) {
+      const p = part.trim();
+      if (p.startsWith("'") && p.endsWith("'") && isSingleStringToken(p, "'")) {
+        resolved.push(p.slice(1, -1).replace(/\\(['\\])/g, '$1'));
+      } else if (p.startsWith('"') && p.endsWith('"') && isSingleStringToken(p, '"')) {
+        resolved.push(unescapeDoubleQuotedPhp(p.slice(1, -1)));
+      } else {
+        allStrings = false;
+        break;
+      }
+    }
+    if (allStrings) return resolved.join('');
+  }
   return trimmed;
+}
+
+function splitTopLevelDotConcat(expr) {
+  const parts = [];
+  let cur = '';
+  let quote = null;
+  let depth = 0;
+  for (let i = 0; i < expr.length; i += 1) {
+    const c = expr[i];
+    if (quote) {
+      cur += c;
+      if (c === '\\' && i + 1 < expr.length) { cur += expr[i + 1]; i += 1; }
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"') { quote = c; cur += c; }
+    else if (c === '(' || c === '[') { depth += 1; cur += c; }
+    else if (c === ')' || c === ']') { depth = Math.max(0, depth - 1); cur += c; }
+    else if (c === '.' && depth === 0) { parts.push(cur); cur = ''; }
+    else { cur += c; }
+  }
+  if (parts.length === 0) return null;
+  parts.push(cur);
+  return parts;
 }
 
 function isSingleStringToken(str, quote) {
@@ -203,12 +251,19 @@ function extractDefines(code) {
       continue;
     }
 
-    // Match word-bounded `define(`
+    // Match word-bounded standalone `define(` (ignoring `$obj->define(` and `Foo::define(`)
     if (
       (ch === 'd' || ch === 'D') &&
       code.slice(i, i + 6).toLowerCase() === 'define' &&
       (i === 0 || !/[A-Za-z0-9_$]/.test(code[i - 1]))
     ) {
+      let prevIdx = i - 1;
+      while (prevIdx >= 0 && /\s/.test(code[prevIdx])) prevIdx -= 1;
+      const prevTwo = prevIdx >= 1 ? code.slice(prevIdx - 1, prevIdx + 1) : '';
+      if (prevTwo === '->' || prevTwo === '::') {
+        i += 6;
+        continue;
+      }
       let j = i + 6;
       while (j < len && /\s/.test(code[j])) j += 1;
       if (code[j] === '(') {
@@ -251,10 +306,31 @@ function extractDefines(code) {
 
 function extractTablePrefix(code) {
   let prefix = 'wp_';
-  const regex = /\$table_prefix\s*=\s*(['"])([^'"]+)\1\s*;/g;
-  let m;
-  while ((m = regex.exec(code)) !== null) {
-    prefix = m[2]; // last assignment wins
+  const len = code.length;
+  let i = 0;
+  while (i < len) {
+    const ch = code[i];
+    // Skip string literals so `$table_prefix = '...'` inside notes/strings is ignored
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      i += 1;
+      while (i < len) {
+        if (code[i] === '\\') { i += 2; continue; }
+        if (code[i] === q) { i += 1; break; }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '$' && code.startsWith('$table_prefix', i)) {
+      const rest = code.slice(i);
+      const m = rest.match(/^\$table_prefix\s*=\s*(['"])([^'"]+)\1\s*;/);
+      if (m) {
+        prefix = m[2]; // last real assignment wins
+        i += m[0].length;
+        continue;
+      }
+    }
+    i += 1;
   }
   return prefix;
 }

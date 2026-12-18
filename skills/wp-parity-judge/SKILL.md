@@ -20,12 +20,14 @@ Use this skill ONLY from **`wpreplica-judge`** (or when auditing a completed pha
 
 ## Step 2 — Run Quantitative Parity Script
 
-Execute `wpreplica-judge` (`scripts/judge-parity.mjs`) against `.wpreplica/manifests/routes.json` (or specific `--route` flags for a Phase 5 batch):
+Scope audited routes to the active phase (Phase 4 runs functional boot/ETL/auth checks without requiring `>= 95%` page visual parity; Phases 5–8 pass only the batch/phase routes via `--route ...`; Phase 9 sweeps the full `.wpreplica/manifests/routes.json`).
+
+Note that `wpreplica-judge` exits with code **`0`** on `PASS`, **`2`** on a completed `FAIL` verdict, and **`1`** on argument/runtime error:
 ```bash
 wpreplica-judge \
   --live "https://example.com" \
   --local "http://localhost:3000" \
-  --routes ".wpreplica/manifests/routes.json" \
+  --route "/" --route "/about" \
   --out ".wpreplica/reports/phase-5" \
   --verdict-out ".wpreplica/reports/phase-5-verdict.json" \
   --phase 5 \

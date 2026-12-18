@@ -14,14 +14,14 @@ Use this skill to migrate **everything** in a WooCommerce installation—both th
 
 ## Complete WooCommerce Data Parity Checklist
 
-Extract from `.wpreplica/manifests/woocommerce.json` (tables `wp_posts` (`product`, `product_variation`, `shop_order`, `shop_coupon`), `wp_postmeta`, `wp_wc_product_meta_lookup`, `wp_wc_orders` (HPOS), `wp_woocommerce_attribute_taxonomies`, `wp_woocommerce_shipping_zones`, `wp_woocommerce_shipping_zone_methods`, `wp_woocommerce_tax_rates`, `wp_woocommerce_order_items`, `wp_woocommerce_order_itemmeta`):
+Extract from `.wpreplica/manifests/woocommerce.json` (tables `wp_posts` (`product`, `product_variation`, `shop_order`, `shop_coupon`), `wp_postmeta`, `wp_termmeta`, `wp_wc_orders` (HPOS), `wp_wc_orders_meta`, `wp_wc_order_addresses`, `wp_woocommerce_attribute_taxonomies`, `wp_woocommerce_shipping_zones`, `wp_woocommerce_shipping_zone_methods`, `wp_woocommerce_tax_rates`, `wp_woocommerce_order_items`, `wp_woocommerce_order_itemmeta`, and `wp_comments`/`wp_commentmeta` for product reviews):
 
 - **Product Types**: Simple, Variable (with full `pa_*` attribute definitions & variation matrix), Grouped, External/Affiliate, Virtual, and Downloadable (with secure gated download URLs).
 - **Pricing & Inventory**: Regular price, sale price, scheduled sale `from`/`to` dates, SKU, stock quantity, `manage_stock`, `stock_status` (`instock`, `outofstock`, `onbackorder`), low-stock threshold, weight & dimensions (`L × W × H`).
 - **Media**: Featured image + ordered product gallery + per-variation image overrides + alt text.
 - **Taxonomies & Discovery**: Hierarchical `product_cat` (with category thumbnails), `product_tag`, brands, custom global attributes (`pa_color`, `pa_size`, etc.), upsells, cross-sells, featured flag, average rating & customer reviews.
 - **Commerce Rules**: Coupons (`percent`, `fixed_cart`, `fixed_product`, min/max spend, expiry, usage limits, product/category inclusions & exclusions), Shipping Zones/Classes/Methods (Flat Rate, Free Shipping threshold, Local Pickup), Tax Classes & Rates (prices entered inclusive vs exclusive of tax, currency symbol/position/decimals).
-- **Orders & Customers**: Supports both legacy `shop_order` posts AND WooCommerce HPOS (`wp_wc_orders`), preserving line items, variation metadata, totals, taxes, shipping lines, coupon discounts, billing/shipping addresses, order status, and notes.
+- **Orders & Customers**: Supports both WooCommerce HPOS (`wp_wc_orders`, `wp_wc_orders_meta`, `wp_wc_order_addresses` — preferred in dual-write Compatibility Mode) AND legacy `shop_order` posts with line items (`wp_woocommerce_order_items`/`itemmeta`). `ordersSummary.recentOrders` caps inline LLM context at the 50 newest orders while `ordersSummary.totalOrders` reports the full order count; for full historical order ETL beyond 50 orders, stream directly from the source `.sql` dump in your ETL script.
 - **Payment Gateways**: Inspect enabled gateways (`stripe`, `ppcp-gateway`/PayPal, `redsys`, `bizum`, `bacs`, `cod`, `cheque`) and wire modern SDK adapters using env vars (sandbox/test keys during dev & QA).
 
 ## Storefront Capabilities (Subphase 8A)

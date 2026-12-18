@@ -4,7 +4,7 @@ Thank you for your interest in improving **WPReplica**! We welcome pull requests
 
 ## Repository Layout
 
-- `AGENTS.md` & `rules/AGENTS.md` — Harness-agnostic operational guardrails (auto-discovered by Codex, Cursor, Windsurf, Copilot, Gemini CLI, Claude Code, and Antigravity).
+- `AGENTS.md` & `rules/AGENTS.md` — Harness-agnostic operational guardrails (auto-discovered as `AGENTS.md` by Codex/OpenCode/Cursor, loaded via `gemini-extension.json` for Gemini CLI, loaded via `rules/AGENTS.md` for Antigravity, and upserted into `CLAUDE.md` / `.cursor/rules/` / `.windsurf/rules/` / `.github/copilot-instructions.md` by `wpreplica-install`).
 - `.claude-plugin/plugin.json` — Claude Code plugin manifest.
 - `gemini-extension.json` — Gemini CLI extension manifest.
 - `plugin.json` — Antigravity plugin manifest (strict schema; no unknown top-level keys).

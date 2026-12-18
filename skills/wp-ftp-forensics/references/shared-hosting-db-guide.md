@@ -5,7 +5,7 @@ Most shared WordPress hosts configure `define('DB_HOST', 'localhost');` and bloc
 Follow this exact deterministic fallback hierarchy in Phase 1:
 
 ## Priority 1 — Check Existing SQL Backups on FTP (Zero User Effort)
-During `scripts/ftp-inspector.mjs triage`, automatically inspect common backup directories (read-only listing):
+During `wpreplica-ftp triage`, automatically inspect common backup directories (read-only listing):
 - `wp-content/updraft/` (`*-db.gz`)
 - `wp-content/backups-dup-lite/` or `wp-content/backups-dup-pro/`
 - `wp-content/backups/`
@@ -21,7 +21,7 @@ If a recent backup exists, ask the user whether it is fresh enough to use as the
 When MySQL is strictly `localhost`-only and no recent backup sits on FTP, pause and present clear 3-step instructions to the user:
 1. Open hosting control panel (**cPanel / Plesk / hPanel -> phpMyAdmin**).
 2. Select database `<DB_NAME>` -> **Export -> Quick -> Format: SQL -> Go**.
-3. Drop the downloaded `.sql` (or `.sql.gz`) file into `.wpreplica/dumps/source.sql` (gitignored automatically) and confirm so Phase 3 can run `scripts/wp-sql-extractor.mjs`.
+3. Drop the downloaded `.sql` (or `.sql.gz`) file into `.wpreplica/dumps/source.sql` (gitignored automatically) and confirm so Phase 3 can run `wpreplica-sql`.
 
 ## Priority 4 — API & Export Fallback (When SQL Access Is Unavailable)
 If the user cannot access phpMyAdmin at all, offer a degraded-but-functional hybrid extraction:

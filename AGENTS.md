@@ -14,7 +14,7 @@ These rules apply across every AI coding harness (Claude Code, Cursor, OpenAI Co
 - Store FTP/SFTP, source DB, SMTP, and payment credentials **exclusively** in `.wpreplica/.env.local` (and target app secrets in `.env.local`).
 - Before writing any secret file, verify `.gitignore` excludes `.wpreplica/`, `.env`, `.env.*` (except `.env.example`), `*.sql`, `*.sql.gz`, and `*.wpress`.
 - **Never** print raw passwords, DB users/passwords, API keys, `wp-config.php` salts, SMTP passwords, or credential-bearing URLs in chat messages, terminal logs, commit messages, or `.wpreplica/` JSON manifests.
-- Always parse `wp-config.php` via `wpreplica-wpconfig --sync-db-env .wpreplica/.env.local` and delete the raw temp copy immediately afterward.
+- Always parse `wp-config.php` via `wpreplica-wpconfig --input .wpreplica/tmp/wp-config.php --out .wpreplica/manifests/wp-config-sanitized.json --sync-db-env .wpreplica/.env.local` and delete the raw temp copy immediately afterward.
 
 ## 3. Mandatory Phased Execution (Never One-Shot)
 

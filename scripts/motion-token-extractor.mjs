@@ -15,10 +15,18 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { isMainEntrypoint, loadPlaywright, requireFlagValue } from './lib/cli-utils.mjs';
+import { isMainEntrypoint, loadPlaywright, normalizeRouteList, requireFlagValue } from './lib/cli-utils.mjs';
 import { scrubString } from './lib/secret-scrubber.mjs';
 
-function parseArgs(argv) {
+export { normalizeRouteList };
+
+export const CSS_TOKEN_SELECTOR_PATTERNS = {
+  root: '(?:^|[\\s,>+~(]|html):root(?=$|[\\s,:{.[>+~)])',
+  body: '(?:^|[\\s,>+~(])body(?=$|[\\s,:{.[>+~)])',
+  kit: '\\.elementor-kit-'
+};
+
+export function parseArgs(argv) {
   const args = { routes: [], out: '.wpreplica/manifests' };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
@@ -30,18 +38,6 @@ function parseArgs(argv) {
     else { throw new Error(`Unknown flag: ${a}`); }
   }
   return args;
-}
-
-export function normalizeRouteList(rawRoutes) {
-  const list = Array.isArray(rawRoutes) ? rawRoutes : (rawRoutes?.routes || []);
-  return list
-    .map((entry) => {
-      if (typeof entry === 'string') return entry;
-      if (entry && typeof entry === 'object') return entry.route || entry.path || entry.url || null;
-      return null;
-    })
-    .filter(Boolean)
-    .map((r) => (r.startsWith('/') ? r : `/${r}`));
 }
 
 async function navigateResilient(page, targetUrl) {
@@ -57,7 +53,11 @@ async function navigateResilient(page, targetUrl) {
 async function extractPageTelemetry(page, targetUrl) {
   await navigateResilient(page, targetUrl);
 
-  const initial = await page.evaluate(() => {
+  const initial = await page.evaluate((patterns) => {
+    const rootRe = new RegExp(patterns.root);
+    const bodyRe = new RegExp(patterns.body);
+    const kitRe = new RegExp(patterns.kit);
+
     // 1. Deduplicated loaded fonts
     const fontSeen = new Set();
     const loadedFonts = [];
@@ -81,6 +81,7 @@ async function extractPageTelemetry(page, targetUrl) {
 
     const cssVars = {};
     const keyframes = [];
+    const fontFaceUrls = new Set();
 
     function walkRules(ruleList) {
       for (const rule of Array.from(ruleList || [])) {
@@ -88,14 +89,18 @@ async function extractPageTelemetry(page, targetUrl) {
           keyframes.push({ name: rule.name, cssText: rule.cssText.slice(0, 800) });
           continue;
         }
-        if (rule.cssRules && rule.cssRules.length > 0) {
-          walkRules(rule.cssRules);
+        if (rule.type === CSSRule.FONT_FACE_RULE && rule.style) {
+          const src = rule.style.getPropertyValue('src') || '';
+          for (const m of src.matchAll(/url\((['"]?)([^'")]+)\1\)/g)) {
+            if (m[2] && !m[2].startsWith('data:')) fontFaceUrls.add(m[2]);
+          }
           continue;
         }
+        // Extract style props first (handles modern CSS Nesting rules having BOTH style and cssRules!)
         const sel = rule.selectorText || '';
-        const isRoot = /\b:root\b/.test(sel);
-        const isBody = /\bbody\b/.test(sel);
-        const isKit = /\.elementor-kit-/.test(sel);
+        const isRoot = rootRe.test(sel);
+        const isBody = bodyRe.test(sel);
+        const isKit = kitRe.test(sel);
         if (rule.style && (isRoot || isBody || isKit)) {
           const targetStyle = isKit && kitStyle ? kitStyle : (isBody && !isRoot ? bodyStyle : rootStyle);
           for (let i = 0; i < rule.style.length; i += 1) {
@@ -105,6 +110,9 @@ async function extractPageTelemetry(page, targetUrl) {
               if (val) cssVars[prop] = val;
             }
           }
+        }
+        if (rule.cssRules && rule.cssRules.length > 0) {
+          walkRules(rule.cssRules);
         }
       }
     }
@@ -220,6 +228,7 @@ async function extractPageTelemetry(page, targetUrl) {
       designTokens: {
         loadedFonts,
         fontLinks,
+        fontFaceUrls: Array.from(fontFaceUrls).slice(0, 40),
         cssVariables: cssVars,
         typography,
         layout,
@@ -239,12 +248,13 @@ async function extractPageTelemetry(page, targetUrl) {
         beforeScroll
       }
     };
-  });
+  }, CSS_TOKEN_SELECTOR_PATTERNS);
 
   // Sample mutations at EACH scroll checkpoint so reversible animations are captured
   const totalHeight = await page.evaluate(() => (document.body ? document.body.scrollHeight : 0));
   const mutatedByIdx = new Map();
   let headerAfter = null;
+  let headerChangedOnScroll = false;
 
   for (const frac of [0.25, 0.5, 0.75, 1.0]) {
     await page.evaluate((y) => window.scrollTo({ top: y, behavior: 'instant' }), Math.floor(totalHeight * frac));
@@ -267,7 +277,22 @@ async function extractPageTelemetry(page, targetUrl) {
       return { h, items };
     });
 
-    headerAfter = snap.h;
+    if (snap.h) {
+      const beforeH = initial.motionInitial.headerBefore;
+      const mutatedNow = Boolean(
+        beforeH &&
+        (beforeH.backgroundColor !== snap.h.backgroundColor ||
+          beforeH.height !== snap.h.height ||
+          beforeH.className !== snap.h.className ||
+          beforeH.position !== snap.h.position)
+      );
+      if (mutatedNow && !headerChangedOnScroll) {
+        headerChangedOnScroll = true;
+        headerAfter = snap.h;
+      } else if (!headerChangedOnScroll) {
+        headerAfter = snap.h;
+      }
+    }
     for (const before of initial.motionInitial.beforeScroll) {
       const cur = snap.items.find((x) => x.idx === before.idx);
       if (!cur) continue;
@@ -285,14 +310,6 @@ async function extractPageTelemetry(page, targetUrl) {
       }
     }
   }
-
-  const headerChangedOnScroll = Boolean(
-    initial.motionInitial.headerBefore &&
-    headerAfter &&
-    (initial.motionInitial.headerBefore.backgroundColor !== headerAfter.backgroundColor ||
-      initial.motionInitial.headerBefore.height !== headerAfter.height ||
-      initial.motionInitial.headerBefore.className !== headerAfter.className)
-  );
 
   return {
     routeUrl: scrubString(targetUrl),
@@ -322,17 +339,18 @@ async function main() {
     process.exit(args.help ? 0 : 1);
   }
 
-  let routes = args.routes.length > 0 ? normalizeRouteList(args.routes) : ['/'];
+  let routes = normalizeRouteList(args.routes);
   if (args.routesFile) {
     if (!fs.existsSync(args.routesFile)) {
       throw new Error(`Routes manifest not found: ${args.routesFile}`);
     }
     const raw = JSON.parse(fs.readFileSync(args.routesFile, 'utf8'));
-    routes = normalizeRouteList(raw);
+    routes = normalizeRouteList([...normalizeRouteList(raw), ...routes]);
     if (routes.length === 0) {
       throw new Error(`Routes manifest ${args.routesFile} contains 0 routes.`);
     }
   }
+  if (routes.length === 0) routes = ['/'];
 
   const { chromium } = await loadPlaywright();
   const browser = await chromium.launch({ headless: true });

@@ -4,7 +4,7 @@
 
 ```json
 {
-  "schemaVersion": "1.0.0",
+  "schemaVersion": "1.1.0",
   "projectId": "example-com-migration",
   "liveUrl": "https://example.com",
   "createdAt": "2026-12-18T08:00:00.000Z",
@@ -51,8 +51,8 @@
       "name": "pages_and_motion",
       "status": "in_progress",
       "batches": [
-        { "id": "batch-1", "routes": ["/", "/about"], "status": "done", "judgeVerdict": "PASS", "judgeCycles": 1 },
-        { "id": "batch-2", "routes": ["/services", "/contact"], "status": "in_progress", "judgeVerdict": null, "judgeCycles": 0 }
+        { "id": "batch-1", "routes": ["/", "/about"], "status": "done", "judgeVerdict": "PASS", "judgeCycles": 1, "verdictReport": ".wpreplica/reports/phase-5-batch-1-verdict.json" },
+        { "id": "batch-2", "routes": ["/services", "/contact"], "status": "in_progress", "judgeVerdict": null, "judgeCycles": 0, "verdictReport": null }
       ]
     }
   }
@@ -61,7 +61,8 @@
 
 ## Invariants Enforced by `scripts/lib/state-store.mjs` (`wpreplica-state`)
 
-1. Phase `4` through `9` **cannot** transition to `"done"` unless `judgeVerdict === "PASS"` and `verdictReport` points to an existing report file inside the workspace containing `"verdict": "PASS"`, matching `phase`, and `checksExecuted > 0`.
+1. Phase `4` through `9` **cannot** transition to `"done"` unless all registered `batches` are `"done"`, `judgeVerdict === "PASS"`, and `verdictReport` points to an existing file inside the workspace (symlink-verified) declaring `"verdict": "PASS"`, matching `"phase": <N>`, and `"summary": { "checksExecuted": > 0 }`.
 2. Phase `3`+ **cannot** start or complete unless `planApproved === true`.
-3. Reaching `3` consecutive failed cycles (`judgeCycles >= 3`) automatically sets phase status to `"escalated_to_user"` and halts further automatic retries until explicitly reset after user intervention.
+3. Reaching `3` consecutive failed cycles (`judgeCycles >= 3`) on a phase or batch automatically sets status to `"escalated_to_user"` and blocks `start-phase` and `record-verdict` retries until explicitly reset with `--reset-escalation` after user intervention.
 4. No secret values (`FTP_PASS`, `DB_PASSWORD`, `SMTP_PASS`, credential URLs, or API keys) may ever appear in `.wpreplica/state.json`.
+5. Update `detectedCapabilities` and `userDecisions` cleanly via `wpreplica-state set-meta --capabilities-json '{...}' --decisions-json '{...}'`.

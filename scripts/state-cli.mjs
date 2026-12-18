@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * CLI wrapper for `.wpreplica/state.json` so any AI agent harness
- * (Claude Code, Cursor, Codex, Gemini CLI, Windsurf, Copilot, Antigravity)
- * can manage phases, batches, approvals, and Judge gates atomically.
+ * CLI wrapper for `.wpreplica/state.json` (wpreplica-state) so any AI coding
+ * harness can manage phases, batches, metadata, approvals, and Judge gates atomically.
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
 import { isMainEntrypoint, requireFlagValue } from './lib/cli-utils.mjs';
 import {
@@ -20,10 +20,17 @@ import {
 
 function parseArgs(argv) {
   const command = argv[2];
-  const args = { command, statePath: '.wpreplica/state.json', resetAfterUserResolution: false };
+  const args = {
+    command,
+    statePath: '.wpreplica/state.json',
+    workspace: null,
+    resetAfterUserResolution: false,
+    force: false
+  };
   for (let i = 3; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--state') { args.statePath = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--workspace') { args.workspace = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--project') { args.projectId = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--live-url') { args.liveUrl = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--phase') { args.phase = requireFlagValue(argv, i, a); i += 1; }
@@ -31,35 +38,59 @@ function parseArgs(argv) {
     else if (a === '--report') { args.reportPath = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--batch') { args.batchId = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--batches-json') { args.batchesJson = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--capabilities-json') { args.capabilitiesJson = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--decisions-json') { args.decisionsJson = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--reset-escalation') { args.resetAfterUserResolution = true; }
+    else if (a === '--force') { args.force = true; }
     else if (a === '--help' || a === '-h') { args.help = true; }
     else { throw new Error(`Unknown flag: ${a}`); }
   }
   return args;
 }
 
+function resolveWorkspaceRoot(statePath, explicitWorkspace) {
+  if (explicitWorkspace) return path.resolve(explicitWorkspace);
+  const parentDir = path.dirname(statePath);
+  if (path.basename(parentDir) === '.wpreplica') {
+    return path.resolve(parentDir, '..');
+  }
+  return process.cwd();
+}
+
+function parseJsonArg(raw, flagName) {
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Invalid JSON passed to ${flagName}: ${err.message}`);
+  }
+}
+
 function main() {
   const args = parseArgs(process.argv);
-  if (!args.command || args.help || args.command === '--help') {
+  if (!args.command || args.help || args.command === '--help' || args.command === '-h') {
     console.log([
       'WPReplica State Machine CLI (wpreplica-state)',
       '',
       'Commands:',
-      '  init           --project <id> --live-url <url> [--state .wpreplica/state.json]',
+      '  init           --project <id> --live-url <url> [--state .wpreplica/state.json] [--force]',
       '  status         [--state .wpreplica/state.json]',
+      '  set-meta       [--capabilities-json \'{...}\'] [--decisions-json \'{...}\']',
       '  approve-plan   [--state .wpreplica/state.json]',
-      '  start-phase    --phase <0-9> [--state .wpreplica/state.json]',
+      '  start-phase    --phase <0-9> [--reset-escalation]',
       '  set-batches    --phase <0-9> --batches-json \'[{"id":"batch-1","routes":["/"]}]\'',
       '  record-verdict --phase <4-9> --verdict <PASS|FAIL> --report <path> [--batch <id>] [--reset-escalation]',
-      '  complete-phase --phase <0-9> [--state .wpreplica/state.json]'
+      '  complete-phase --phase <0-9> [--workspace <dir>] [--state .wpreplica/state.json]'
     ].join('\n'));
     process.exit(0);
   }
 
   const statePath = path.resolve(args.statePath);
-  const workspaceRoot = path.resolve(path.dirname(statePath), '..');
+  const workspaceRoot = resolveWorkspaceRoot(statePath, args.workspace);
 
   if (args.command === 'init') {
+    if (fs.existsSync(statePath) && !args.force) {
+      throw new Error(`State file already exists at ${statePath}. Resume existing migration or pass --force to reinitialize.`);
+    }
     const state = createInitialState({ projectId: args.projectId, liveUrl: args.liveUrl });
     const saved = saveState(statePath, state);
     console.log(JSON.stringify({ initialized: statePath, projectId: saved.projectId, currentPhase: saved.currentPhase }, null, 2));
@@ -76,6 +107,26 @@ function main() {
     return;
   }
 
+  if (args.command === 'set-meta') {
+    if (args.capabilitiesJson) {
+      const caps = parseJsonArg(args.capabilitiesJson, '--capabilities-json');
+      if (!caps || typeof caps !== 'object' || Array.isArray(caps)) {
+        throw new Error('--capabilities-json must be a JSON object');
+      }
+      state.detectedCapabilities = { ...(state.detectedCapabilities || {}), ...caps };
+    }
+    if (args.decisionsJson) {
+      const dec = parseJsonArg(args.decisionsJson, '--decisions-json');
+      if (!dec || typeof dec !== 'object' || Array.isArray(dec)) {
+        throw new Error('--decisions-json must be a JSON object');
+      }
+      state.userDecisions = { ...(state.userDecisions || {}), ...dec };
+    }
+    saveState(statePath, state);
+    console.log(JSON.stringify({ updated: statePath, detectedCapabilities: state.detectedCapabilities, userDecisions: state.userDecisions }, null, 2));
+    return;
+  }
+
   if (args.command === 'approve-plan') {
     state.planApproved = true;
     saveState(statePath, state);
@@ -84,14 +135,14 @@ function main() {
   }
 
   if (args.command === 'start-phase') {
-    startPhase(state, args.phase);
+    startPhase(state, args.phase, { resetAfterUserResolution: args.resetAfterUserResolution });
     saveState(statePath, state);
     console.log(JSON.stringify({ currentPhase: state.currentPhase, status: state.phases[String(state.currentPhase)].status }, null, 2));
     return;
   }
 
   if (args.command === 'set-batches') {
-    const batches = JSON.parse(args.batchesJson || '[]');
+    const batches = parseJsonArg(args.batchesJson || '[]', '--batches-json');
     registerPhaseBatches(state, args.phase, batches);
     saveState(statePath, state);
     console.log(JSON.stringify({ phase: Number(args.phase), batchesCount: batches.length }, null, 2));
@@ -100,7 +151,11 @@ function main() {
 
   if (args.command === 'record-verdict') {
     if (args.batchId) {
-      updateBatchVerdict(state, args.phase, args.batchId, { verdict: args.verdict, reportPath: args.reportPath });
+      updateBatchVerdict(state, args.phase, args.batchId, {
+        verdict: args.verdict,
+        reportPath: args.reportPath,
+        resetAfterUserResolution: args.resetAfterUserResolution
+      });
     } else {
       recordJudgeVerdict(state, args.phase, {
         verdict: args.verdict,

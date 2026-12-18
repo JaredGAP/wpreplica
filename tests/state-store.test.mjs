@@ -43,23 +43,30 @@ test('enforces plan approval, strict Judge PASS gates, phase binding, 3-cycle lo
     const failReport = path.join(reportsDir, 'phase-4-fail.json');
     fs.writeFileSync(failReport, JSON.stringify({ phase: 4, verdict: 'FAIL', summary: { checksExecuted: 3 } }));
 
-    // 3 FAIL cycles -> escalates and blocks further automated retries
+    // 3 FAIL cycles -> escalates and blocks BOTH startPhase AND recordJudgeVerdict until explicit reset
     recordJudgeVerdict(state, 4, { verdict: 'FAIL', reportPath: failReport });
     recordJudgeVerdict(state, 4, { verdict: 'FAIL', reportPath: failReport });
     recordJudgeVerdict(state, 4, { verdict: 'FAIL', reportPath: failReport });
     assert.equal(state.phases['4'].status, 'escalated_to_user');
+    assert.throws(() => startPhase(state, 4), /escalated_to_user/);
     assert.throws(() => recordJudgeVerdict(state, 4, { verdict: 'FAIL', reportPath: failReport }), /escalated_to_user/);
+
+    // Rejects forged minimal { verdict: "PASS" } missing phase or summary.checksExecuted
+    const forgedPass = path.join(reportsDir, 'forged.json');
+    fs.writeFileSync(forgedPass, JSON.stringify({ verdict: 'PASS' }));
+    recordJudgeVerdict(state, 4, { verdict: 'PASS', reportPath: forgedPass, resetAfterUserResolution: true });
+    assert.throws(() => completePhase(state, 4, { workspaceRoot: tmpDir }), /must declare phase === 4/);
 
     // Rejects wrong-phase report, 0-check report, corrupt JSON, and outside-workspace report
     const wrongPhaseReport = path.join(reportsDir, 'phase-5-pass.json');
     fs.writeFileSync(wrongPhaseReport, JSON.stringify({ phase: 5, verdict: 'PASS', summary: { checksExecuted: 3 } }));
-    recordJudgeVerdict(state, 4, { verdict: 'PASS', reportPath: wrongPhaseReport, resetAfterUserResolution: true });
-    assert.throws(() => completePhase(state, 4, { workspaceRoot: tmpDir }), /is for phase 5, not phase 4/);
+    recordJudgeVerdict(state, 4, { verdict: 'PASS', reportPath: wrongPhaseReport });
+    assert.throws(() => completePhase(state, 4, { workspaceRoot: tmpDir }), /must declare phase === 4/);
 
     const zeroCheckReport = path.join(reportsDir, 'phase-4-zero.json');
     fs.writeFileSync(zeroCheckReport, JSON.stringify({ phase: 4, verdict: 'PASS', summary: { checksExecuted: 0 } }));
     recordJudgeVerdict(state, 4, { verdict: 'PASS', reportPath: zeroCheckReport });
-    assert.throws(() => completePhase(state, 4, { workspaceRoot: tmpDir }), /executed 0 checks/);
+    assert.throws(() => completePhase(state, 4, { workspaceRoot: tmpDir }), /checksExecuted > 0/);
 
     const corruptReport = path.join(reportsDir, 'corrupt.json');
     fs.writeFileSync(corruptReport, '{not valid json');
@@ -76,10 +83,21 @@ test('enforces plan approval, strict Judge PASS gates, phase binding, 3-cycle lo
     completePhase(state, 4, { workspaceRoot: tmpDir });
     assert.equal(state.phases['4'].status, 'done');
 
-    // Batch tracking in Phase 5
-    registerPhaseBatches(state, 5, [{ id: 'batch-1', routes: ['/', '/about'] }]);
+    // Batch tracking in Phase 5: incomplete batches block completePhase; 3 batch FAILs lock escalation
+    registerPhaseBatches(state, 5, [{ id: 'batch-1', routes: ['/'] }, { id: 'batch-2', routes: ['/about'] }]);
+    const pass5 = path.join(reportsDir, 'phase-5-verdict.json');
+    fs.writeFileSync(pass5, JSON.stringify({ phase: 5, verdict: 'PASS', summary: { checksExecuted: 6 } }));
+    recordJudgeVerdict(state, 5, { verdict: 'PASS', reportPath: pass5 });
+    assert.throws(() => completePhase(state, 5, { workspaceRoot: tmpDir }), /batches remain incomplete/);
+
     updateBatchVerdict(state, 5, 'batch-1', { verdict: 'PASS', reportPath: '.wpreplica/reports/b1.json' });
-    assert.equal(state.phases['5'].batches[0].status, 'done');
+    updateBatchVerdict(state, 5, 'batch-2', { verdict: 'FAIL', reportPath: failReport });
+    updateBatchVerdict(state, 5, 'batch-2', { verdict: 'FAIL', reportPath: failReport });
+    updateBatchVerdict(state, 5, 'batch-2', { verdict: 'FAIL', reportPath: failReport });
+    assert.throws(() => updateBatchVerdict(state, 5, 'batch-2', { verdict: 'FAIL', reportPath: failReport }), /escalated_to_user/);
+    updateBatchVerdict(state, 5, 'batch-2', { verdict: 'PASS', reportPath: pass5, resetAfterUserResolution: true });
+    completePhase(state, 5, { workspaceRoot: tmpDir });
+    assert.equal(state.phases['5'].status, 'done');
 
     // String '9' properly marks overall migration completed
     const pass9 = path.join(reportsDir, 'phase-9-verdict.json');

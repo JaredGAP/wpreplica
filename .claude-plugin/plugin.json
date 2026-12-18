@@ -1,6 +1,6 @@
 {
   "name": "wpreplica",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Universal multi-agent WordPress-to-Code cloning suite: read-only FTP/SFTP & DB forensics, media, news, users, forms & SMTP, WooCommerce + custom /admin panel, animations, and an adversarial browser QA judge.",
   "author": {
     "name": "JaredGAP",

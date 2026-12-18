@@ -27,6 +27,14 @@ test('resolveSafeLocalPath blocks path traversal, drive prefixes, control chars,
     'sub\\file.txt',
     'C:evil.txt',
     'D:..\\evil.cmd',
+    'CON',
+    'CON.jpg',
+    'NUL.webp',
+    'COM1.png',
+    'LPT9',
+    'photo:evil.exe',
+    'bad*name.jpg',
+    'hero\u202Egpj.exe',
     '..',
     '.',
     'file ',
@@ -53,14 +61,16 @@ test('joinRemote preserves relative WP_REMOTE_ROOT vs absolute paths cleanly', (
   assert.equal(joinRemote('/public_html', 'wp-content/themes', 'astra'), '/public_html/wp-content/themes/astra');
   assert.equal(joinRemote('public_html', 'wp-content/themes', 'astra'), 'public_html/wp-content/themes/astra');
   assert.equal(joinRemote('.', 'wp-config.php'), 'wp-config.php');
+  assert.throws(() => joinRemote('/public_html', '../../etc/passwd'), /Remote path traversal/);
 });
 
-test('sibling-aware isWpGeneratedThumbnail preserves original images named with dimensions', () => {
+test('sibling-aware isWpGeneratedThumbnail preserves original images and rejects empty stems', () => {
   const siblingsWithOriginal = new Set(['hero.webp', 'hero-300x200.webp']);
   const siblingsWithoutOriginal = new Set(['hero-1920x1080.webp']);
 
   assert.equal(isWpGeneratedThumbnail('hero-300x200.webp', siblingsWithOriginal), true);
   assert.equal(isWpGeneratedThumbnail('hero-1920x1080.webp', siblingsWithoutOriginal), false);
+  assert.equal(isWpGeneratedThumbnail('-300x200.jpg'), false);
 });
 
 test('ftp-inspector.mjs contains ZERO remote mutation primitives and detects theme-based builders', () => {
@@ -86,10 +96,11 @@ test('loadEnvFile strips export prefix & inline comments and rejects missing req
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wpreplica-env-'));
   try {
     const envPath = path.join(tmpDir, '.env.local');
-    fs.writeFileSync(envPath, 'export WP_PROTOCOL=sftp # secure\nWP_HOST="ftp.example.com"\n', 'utf8');
+    fs.writeFileSync(envPath, 'export WP_PROTOCOL=sftp # secure\nWP_HOST="ftp.example.com" # prod\nWP_PASS="sec #1 \\"quoted\\"" # inline\n', 'utf8');
     const env = loadEnvFile(envPath, { required: true });
     assert.equal(env.WP_PROTOCOL, 'sftp');
     assert.equal(env.WP_HOST, 'ftp.example.com');
+    assert.equal(env.WP_PASS, 'sec #1 "quoted"');
     assert.throws(() => loadEnvFile(path.join(tmpDir, 'missing.env'), { required: true }), /Env file not found/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

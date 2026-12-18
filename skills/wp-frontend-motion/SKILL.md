@@ -23,14 +23,14 @@ wpreplica-motion \
 ```
 This outputs two authoritative manifests:
 1. **`.wpreplica/manifests/design-tokens.json`**:
-   - Exact deduplicated loaded font families (`document.fonts`), Google Fonts / `@font-face` URLs, and weights.
+   - Exact deduplicated loaded font families (`document.fonts`), Google Fonts stylesheet `<link>` URLs (`fontLinks`), `@font-face` `src` URLs (`fontFaceUrls`), and weights.
    - Computed typography scale (`body`, `h1`–`h6`, `p`, `small`, `a`, `button` — font-size, line-height, letter-spacing, font-weight).
    - Palette tokens (background, surface, text colors, CSS custom properties `--*` from `:root`, `body`, and `.elementor-kit-*`, recursing `@layer`/`@media`/`@supports`).
    - Layout container max-widths, header/footer heights, border radii, and box shadows.
 2. **`.wpreplica/manifests/motion-telemetry.json`**:
    - All stylesheet `@keyframes` definitions (including inside `@layer`/`@media`/`@supports`).
    - Active CSS `transition` declarations on interactive elements.
-   - Detected JavaScript motion libraries (`gsap`, `ScrollTrigger`, `aos`, `wow`, `swiper`, `slick`, `owlCarousel`, `lottie`, `lenis`, `locomotiveScroll`, `elementorMotion`).
+   - Detected JavaScript motion libraries (`gsap`, `scrollTrigger`, `aos`, `wow`, `swiper`, `slick`, `owlCarousel`, `lottie`, `lenis`, `locomotiveScroll`, `elementorMotion`).
    - Scroll-trigger inventory: elements whose computed `opacity` or `transform` mutates across progressive scroll stops (`25%`, `50%`, `75%`, `100%`).
    - Sticky/shrinking header transitions on scroll.
 

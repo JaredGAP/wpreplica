@@ -16,7 +16,7 @@ Use this skill during **Phase 0 (Intake)**, **Phase 1 (Lightweight Triage)**, an
 
 1. **NEVER modify the source server.** Always execute remote operations exclusively through `wpreplica-ftp` (`scripts/ftp-inspector.mjs`).
 2. **NEVER download `wp-content/uploads/` during Phase 1 Triage.** Only collect counts and size estimates until the user approves `MIGRATION_PLAN.md` in Phase 2.
-3. **NEVER print raw credentials or `wp-config.php` secrets.** Always pass `wp-config.php` through `wpreplica-wpconfig --sync-db-env .wpreplica/.env.local` and delete the raw temp copy immediately.
+3. **NEVER print raw credentials or `wp-config.php` secrets.** Always pass `wp-config.php` through `wpreplica-wpconfig --input .wpreplica/tmp/wp-config.php --out .wpreplica/manifests/wp-config-sanitized.json --sync-db-env .wpreplica/.env.local` and delete the raw temp copy immediately.
 
 ## Step-by-Step Procedure
 
@@ -30,6 +30,11 @@ WP_PORT=21
 WP_USER=readonly_user
 WP_PASS=***
 WP_REMOTE_ROOT=/public_html
+# Optional SFTP key / TLS / NAT FTP flags:
+# WP_PRIVATE_KEY_PATH=/path/to/id_ed25519
+# WP_PRIVATE_KEY_PASSPHRASE=
+# WP_TLS_INSECURE=false
+# WP_ALLOW_SEPARATE_TRANSFER_HOST=false
 ```
 Allowed protocols (strict allowlist; typos throw instead of downgrading to plaintext FTP): `sftp`, `ftps` (explicit TLS), `ftps-implicit` (port 990), `ftp`.
 

@@ -2,7 +2,7 @@
 name: wp-forms-smtp
 description: >-
   Complete migration of WordPress forms (Contact Form 7, WPForms, Gravity Forms,
-  Fluent Forms, Ninja Forms, Elementor Pro Forms) and SMTP mail configurations
+  Fluent Forms, Ninja Forms, Formidable, Elementor Pro Forms) and SMTP mail configurations
   (WP Mail SMTP, FluentSMTP, Post SMTP, Easy WP SMTP, wp-config constants) into
   typed backend endpoints, submission storage, spam protection, and safe SMTP
   delivery with local QA sink testing. Use during Phases 3 and 7.
@@ -18,10 +18,10 @@ Use this skill to clone every interactive form and its exact email delivery pipe
 | :--- | :--- | :--- |
 | **Contact Form 7** | `wp_posts` (`post_type='wpcf7_contact_form'`) + `_form`, `_mail`, `_mail_2`, `_messages` | Field shortcodes (`[text* your-name]`), required flags, mail recipient/subject/body templates, autoresponder (`_mail_2`), localized status messages |
 | **WPForms** | `wp_posts` (`post_type='wpforms'`) JSON `post_content` | Multi-column layouts, field types, conditional logic, notifications, confirmation message/redirect URL |
-| **Gravity Forms** | `wp_gf_form` + `wp_gf_form_meta` | Fields, conditional logic, multi-page steps, notifications, entry export |
-| **Fluent Forms** | `wp_fluentform_forms` | Form fields JSON, settings, conditional rules, webhooks |
+| **Gravity Forms** | `wp_gf_form` + `wp_gf_form_meta` | Form display config, fields, conditional logic, confirmations, notifications |
+| **Fluent Forms** | `wp_fluentform_forms` | Form fields JSON, appearance settings, conditional rules |
 | **Elementor Pro Forms** | `_elementor_data` widgets with `widgetType === "form"` | Fields, column widths, email/email2 actions, webhook URLs, redirect action, custom messages |
-| **Ninja Forms / Formidable** | `wp_nf3_forms` / `wp_nf3_fields` / `wp_frm_forms` | Fields, validation, email actions |
+| **Ninja Forms / Formidable** | `wp_nf3_forms` + `wp_nf3_fields` / `wp_frm_forms` | Form metadata, field definitions (`nf3_fields`), and Formidable options |
 
 ## Supported WordPress SMTP Plugins
 

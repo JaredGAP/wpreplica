@@ -14,4 +14,4 @@ Different WordPress themes and builders store layout trees, styling, and animati
 
 ## Practical Rule for Pixel-Perfect Fidelity
 
-Never rely on raw PHP templates or shortcodes alone—always pair **structured DB extraction** (clean content, fields, relationships) with **live browser DOM + computed style + animation telemetry** (`scripts/motion-token-extractor.mjs`) so dynamically computed classes, responsive rules, and JS-driven animations are captured with 100% fidelity.
+Never rely on raw PHP templates or shortcodes alone—always pair **structured DB extraction** (clean content, fields, relationships) with **live browser DOM + computed style + animation telemetry** (`wpreplica-motion`) so dynamically computed classes, responsive rules, and JS-driven animations are captured with 100% fidelity.

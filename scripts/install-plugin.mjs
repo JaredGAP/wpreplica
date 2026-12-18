@@ -2,16 +2,16 @@
 /**
  * Universal Multi-Harness Installer for WPReplica (wpreplica-install).
  *
- * Installs WPReplica's agents, skills, rules, and CLI toolkit cleanly for ANY
- * AI coding agent harness:
- *   --target universal    (default: AGENTS.md + .agents/skills + .agents/agents)
- *   --target claude       (Claude Code: .claude/agents + .claude/skills + CLAUDE.md pointer)
- *   --target cursor       (Cursor: .cursor/rules/wpreplica.mdc + .agents/skills + .agents/agents)
+ * Installs WPReplica's agents, skills, rules, and CLI toolkit cleanly using
+ * each AI harness's native directory conventions:
+ *   --target universal    (AGENTS.md + .agents/skills + .agents/agents)
+ *   --target claude       (Claude Code: .claude/agents + .claude/skills + CLAUDE.md, workspace or --global)
+ *   --target cursor       (Cursor: .cursor/rules/wpreplica.mdc + .cursor/agents + .agents/skills)
  *   --target codex        (OpenAI Codex: AGENTS.md + .agents/skills + .agents/agents)
- *   --target gemini       (Gemini CLI: .gemini/skills + GEMINI.md pointer)
- *   --target windsurf     (Windsurf: .windsurf/rules/wpreplica.md + .agents/skills)
- *   --target copilot      (GitHub Copilot: .github/copilot-instructions.md + .agents/skills)
- *   --target antigravity  (Antigravity Plugin: ~/.gemini/config/plugins/wpreplica or .agents/plugins/wpreplica)
+ *   --target gemini       (Gemini CLI: .gemini/agents + .gemini/skills + GEMINI.md)
+ *   --target windsurf     (Windsurf: .windsurf/rules/wpreplica.md [always_on] + .agents/skills + .agents/agents)
+ *   --target copilot      (GitHub Copilot: .github/copilot-instructions.md + .agents/skills + .agents/agents)
+ *   --target antigravity  (Antigravity Plugin: ~/.gemini/config/plugins/wpreplica [--global] or .agents/plugins/wpreplica)
  */
 
 import fs from 'node:fs';
@@ -31,6 +31,8 @@ export const SUPPORTED_TARGETS = new Set([
   'antigravity'
 ]);
 
+const GLOBAL_SUPPORTED_TARGETS = new Set(['antigravity', 'claude']);
+
 const FULL_BUNDLE_ITEMS = [
   'AGENTS.md',
   'plugin.json',
@@ -39,6 +41,7 @@ const FULL_BUNDLE_ITEMS = [
   'package.json',
   'package-lock.json',
   'README.md',
+  'CONTRIBUTING.md',
   'LICENSE',
   'SECURITY.md',
   'assets',
@@ -68,6 +71,13 @@ export function resolveInstallPlan({ target = 'universal', scope = 'workspace', 
   const absRepo = path.resolve(repoRoot);
   const absWorkspace = workspace ? path.resolve(workspace) : process.cwd();
 
+  if (scope === 'global' && !GLOBAL_SUPPORTED_TARGETS.has(normalizedTarget)) {
+    throw new Error(
+      `--global is only supported for targets: ${[...GLOBAL_SUPPORTED_TARGETS].join(', ')}. ` +
+      `For --target ${normalizedTarget}, pass --workspace /path/to/your-project.`
+    );
+  }
+
   if (normalizedTarget === 'antigravity') {
     const destDir = scope === 'global'
       ? path.join(os.homedir(), '.gemini', 'config', 'plugins', 'wpreplica')
@@ -90,13 +100,41 @@ export function resolveInstallPlan({ target = 'universal', scope = 'workspace', 
   };
 }
 
-function appendOrCreatePointer(filePath, marker, block) {
+function isSameOrInside(parentDir, candidateDir) {
+  const realParent = fs.existsSync(parentDir) ? fs.realpathSync(path.resolve(parentDir)) : path.resolve(parentDir);
+  const realCandidate = fs.existsSync(candidateDir) ? fs.realpathSync(path.resolve(candidateDir)) : path.resolve(candidateDir);
+  const a = process.platform === 'win32' ? realParent.toLowerCase() : realParent;
+  const b = process.platform === 'win32' ? realCandidate.toLowerCase() : realCandidate;
+  if (a === b) return true;
+  const rel = path.relative(a, b);
+  return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * Inserts OR cleanly updates a `<!-- wpreplica:start --> ... <!-- wpreplica:end -->`
+ * block in-place while preserving all user-authored text outside the markers.
+ */
+export function upsertDelimitedBlock(filePath, content) {
+  const startMarker = '<!-- wpreplica:start -->';
+  const endMarker = '<!-- wpreplica:end -->';
+  const wrapped = `${startMarker}\n${content.trim()}\n${endMarker}`;
+
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const existing = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
-  if (existing.includes(marker)) return false;
-  const sep = existing.length > 0 && !existing.endsWith('\n\n') ? '\n\n' : '';
-  fs.writeFileSync(filePath, `${existing}${sep}${block}\n`, 'utf8');
-  return true;
+
+  const startIdx = existing.indexOf(startMarker);
+  const endIdx = existing.indexOf(endMarker);
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+    const before = existing.slice(0, startIdx);
+    const after = existing.slice(endIdx + endMarker.length);
+    const next = `${before}${wrapped}${after}`;
+    fs.writeFileSync(filePath, next.endsWith('\n') ? next : `${next}\n`, 'utf8');
+    return 'updated';
+  }
+
+  const sep = existing.length > 0 && !existing.endsWith('\n\n') ? (existing.endsWith('\n') ? '\n' : '\n\n') : '';
+  fs.writeFileSync(filePath, `${existing}${sep}${wrapped}\n`, 'utf8');
+  return 'inserted';
 }
 
 function copyCleanDir(src, dst) {
@@ -107,11 +145,26 @@ function copyCleanDir(src, dst) {
   fs.cpSync(src, dst, { recursive: true, force: true });
 }
 
+function copyAgentsForHarness(absRepo, agentsDest, target) {
+  fs.mkdirSync(agentsDest, { recursive: true });
+  for (const file of fs.readdirSync(path.join(absRepo, 'agents'))) {
+    let text = fs.readFileSync(path.join(absRepo, 'agents', file), 'utf8');
+    // For Claude Code, add native `disallowedTools: Edit` on Judge to prevent source patching
+    if (target === 'claude' && file === 'wpreplica-judge.md' && !text.includes('disallowedTools:')) {
+      text = text.replace(/^(---\r?\n[\s\S]*?)(---)/, '$1disallowedTools: Edit\n$2');
+    }
+    fs.writeFileSync(path.join(agentsDest, file), text, 'utf8');
+  }
+}
+
 export function executeInstallPlan(plan, { dryRun = false } = {}) {
   const { absRepo, destDir, target, mode } = plan;
 
-  if (path.resolve(absRepo) === path.resolve(destDir)) {
-    throw new Error(`Refusing to install WPReplica onto its own source repository (${destDir}). Pass --workspace /path/to/your-project or --global.`);
+  if (isSameOrInside(absRepo, destDir)) {
+    throw new Error(
+      `Refusing to install WPReplica inside its own source repository (${destDir}). ` +
+      'Pass --workspace /path/to/your-project or --global.'
+    );
   }
 
   const actions = [];
@@ -138,46 +191,41 @@ export function executeInstallPlan(plan, { dryRun = false } = {}) {
 
   if (target === 'claude') {
     const base = plan.scope === 'global' ? destDir : path.join(destDir, '.claude');
+    const claudeMdPath = plan.scope === 'global' ? path.join(destDir, 'CLAUDE.md') : path.join(destDir, 'CLAUDE.md');
     actions.push(`Install agents -> ${path.join(base, 'agents')}`);
     actions.push(`Install skills -> ${path.join(base, 'skills')}`);
+    actions.push(`Upsert guardrails -> ${claudeMdPath}`);
     if (!dryRun) {
-      fs.mkdirSync(path.join(base, 'agents'), { recursive: true });
+      copyAgentsForHarness(absRepo, path.join(base, 'agents'), 'claude');
       fs.mkdirSync(path.join(base, 'skills'), { recursive: true });
-      for (const f of fs.readdirSync(path.join(absRepo, 'agents'))) {
-        fs.copyFileSync(path.join(absRepo, 'agents', f), path.join(base, 'agents', f));
-      }
       for (const d of fs.readdirSync(path.join(absRepo, 'skills'))) {
         copyCleanDir(path.join(absRepo, 'skills', d), path.join(base, 'skills', d));
       }
-      if (plan.scope === 'workspace') {
-        appendOrCreatePointer(
-          path.join(destDir, 'CLAUDE.md'),
-          '<!-- wpreplica:start -->',
-          `<!-- wpreplica:start -->\n${rulesText.trim()}\n<!-- wpreplica:end -->`
-        );
-      }
+      upsertDelimitedBlock(claudeMdPath, rulesText);
     }
     return { plan, actions };
   }
 
-  // Shared workspace skills & agents install for universal/cursor/codex/gemini/windsurf/copilot
+  // Native per-harness skills & agents destinations
   const skillsDest = target === 'gemini'
     ? path.join(destDir, '.gemini', 'skills')
     : path.join(destDir, '.agents', 'skills');
-  const agentsDest = path.join(destDir, '.agents', 'agents');
+
+  const agentsDest = target === 'gemini'
+    ? path.join(destDir, '.gemini', 'agents')
+    : (target === 'cursor'
+      ? path.join(destDir, '.cursor', 'agents')
+      : path.join(destDir, '.agents', 'agents'));
 
   actions.push(`Install skills -> ${skillsDest}`);
   actions.push(`Install agents -> ${agentsDest}`);
 
   if (!dryRun) {
     fs.mkdirSync(skillsDest, { recursive: true });
-    fs.mkdirSync(agentsDest, { recursive: true });
     for (const d of fs.readdirSync(path.join(absRepo, 'skills'))) {
       copyCleanDir(path.join(absRepo, 'skills', d), path.join(skillsDest, d));
     }
-    for (const f of fs.readdirSync(path.join(absRepo, 'agents'))) {
-      fs.copyFileSync(path.join(absRepo, 'agents', f), path.join(agentsDest, f));
-    }
+    copyAgentsForHarness(absRepo, agentsDest, target);
   }
 
   if (target === 'cursor') {
@@ -190,41 +238,29 @@ export function executeInstallPlan(plan, { dryRun = false } = {}) {
     }
   } else if (target === 'windsurf') {
     const ruleFile = path.join(destDir, '.windsurf', 'rules', 'wpreplica.md');
-    actions.push(`Write Windsurf rule -> ${ruleFile}`);
+    actions.push(`Write Windsurf always_on rule -> ${ruleFile}`);
     if (!dryRun) {
       fs.mkdirSync(path.dirname(ruleFile), { recursive: true });
-      fs.writeFileSync(ruleFile, rulesText, 'utf8');
+      const md = `---\ntrigger: always_on\n---\n\n${rulesText}`;
+      fs.writeFileSync(ruleFile, md, 'utf8');
     }
   } else if (target === 'copilot') {
     const copilotFile = path.join(destDir, '.github', 'copilot-instructions.md');
-    actions.push(`Append Copilot instructions -> ${copilotFile}`);
+    actions.push(`Upsert Copilot instructions -> ${copilotFile}`);
     if (!dryRun) {
-      appendOrCreatePointer(
-        copilotFile,
-        '<!-- wpreplica:start -->',
-        `<!-- wpreplica:start -->\n${rulesText.trim()}\n<!-- wpreplica:end -->`
-      );
+      upsertDelimitedBlock(copilotFile, rulesText);
     }
   } else if (target === 'gemini') {
     const geminiMd = path.join(destDir, 'GEMINI.md');
-    actions.push(`Append GEMINI.md instructions -> ${geminiMd}`);
+    actions.push(`Upsert GEMINI.md instructions -> ${geminiMd}`);
     if (!dryRun) {
-      appendOrCreatePointer(
-        geminiMd,
-        '<!-- wpreplica:start -->',
-        `<!-- wpreplica:start -->\n${rulesText.trim()}\n<!-- wpreplica:end -->`
-      );
+      upsertDelimitedBlock(geminiMd, rulesText);
     }
   } else {
-    // universal / codex -> root AGENTS.md
     const agentsMd = path.join(destDir, 'AGENTS.md');
-    actions.push(`Append AGENTS.md instructions -> ${agentsMd}`);
+    actions.push(`Upsert AGENTS.md instructions -> ${agentsMd}`);
     if (!dryRun) {
-      appendOrCreatePointer(
-        agentsMd,
-        '<!-- wpreplica:start -->',
-        `<!-- wpreplica:start -->\n${rulesText.trim()}\n<!-- wpreplica:end -->`
-      );
+      upsertDelimitedBlock(agentsMd, rulesText);
     }
   }
 
@@ -262,11 +298,7 @@ function main() {
       'Usage:',
       '  wpreplica-install --target <universal|claude|cursor|codex|gemini|windsurf|copilot|antigravity> [--workspace <dir> | --global] [--dry-run]',
       '',
-      'Examples:',
-      '  node scripts/install-plugin.mjs --target universal --workspace /path/to/my-app',
-      '  node scripts/install-plugin.mjs --target claude --workspace /path/to/my-app',
-      '  node scripts/install-plugin.mjs --target cursor --workspace /path/to/my-app',
-      '  node scripts/install-plugin.mjs --target antigravity --global'
+      'Note: --global is supported for `claude` and `antigravity`; all other targets install into --workspace <dir>.'
     ].join('\n'));
     process.exit(0);
   }
@@ -278,7 +310,7 @@ function main() {
   const prefix = args.dryRun ? '[dry-run] ' : '';
   console.log(`${prefix}WPReplica install (${plan.target} / ${plan.scope}):`);
   for (const act of actions) console.log(`  - ${act}`);
-  console.log('\nTo make the CLI binaries (`wpreplica-ftp`, `wpreplica-sql`, `wpreplica-judge`, etc.) available in every workspace:');
+  console.log('\nTo make the CLI binaries (`wpreplica-ftp`, `wpreplica-sql`, `wpreplica-judge`, `wpreplica-state`, etc.) available in every workspace:');
   console.log(`  cd "${repoRoot}" && npm install && npm link`);
 }
 

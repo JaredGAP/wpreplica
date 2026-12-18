@@ -1,18 +1,26 @@
 /**
  * Shared CLI utilities for all WPReplica Node.js ESM entrypoints.
- * Fixes bin symlink resolution on POSIX, drive-letter casing on Windows,
- * strict argument parsing (prevents flag-swallowing), and optional Playwright loading.
+ * Handles POSIX symlinks, Windows 8.3 short paths & drive-letter casing,
+ * strict argument parsing (accepting negative numbers & dash-prefixed values
+ * while blocking accidental flag-swallowing), and optional Playwright loading.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+function realpathSafe(targetPath) {
+  if (typeof fs.realpathSync.native === 'function') {
+    return fs.realpathSync.native(targetPath);
+  }
+  return fs.realpathSync(targetPath);
+}
+
 export function isMainEntrypoint(importMetaUrl, argv1 = process.argv[1]) {
   if (!argv1) return false;
   try {
-    const resolvedSelf = fs.realpathSync(fileURLToPath(importMetaUrl));
-    const resolvedArgv = fs.realpathSync(path.resolve(argv1));
+    const resolvedSelf = realpathSafe(fileURLToPath(importMetaUrl));
+    const resolvedArgv = realpathSafe(path.resolve(argv1));
     if (process.platform === 'win32') {
       return resolvedSelf.toLowerCase() === resolvedArgv.toLowerCase();
     }
@@ -22,12 +30,58 @@ export function isMainEntrypoint(importMetaUrl, argv1 = process.argv[1]) {
   }
 }
 
-export function requireFlagValue(argv, index, flagName) {
+/**
+ * Reads a flag's required value while allowing negative numeric literals (`-5`)
+ * and single `-`, while rejecting missing values or a subsequent `--flag` / short flag.
+ */
+export function requireFlagValue(argv, index, flagName, { allowDashValue = false } = {}) {
   const next = argv[index + 1];
-  if (next === undefined || next === '' || (next.startsWith('-') && next !== '-')) {
+  if (next === undefined || next === '') {
     throw new Error(`Missing value for flag ${flagName}`);
   }
+  if (!allowDashValue) {
+    const isNegativeNumber = /^-\d+(?:\.\d+)?$/.test(next);
+    const looksLikeFlag = /^--[A-Za-z]/.test(next) || /^-[A-Za-z]$/.test(next);
+    if (looksLikeFlag && !isNegativeNumber) {
+      throw new Error(`Missing value for flag ${flagName}`);
+    }
+  }
   return next;
+}
+
+export function parseStrictInt(raw, flagName, { min = Number.MIN_SAFE_INTEGER, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (typeof raw !== 'string' || !/^-?\d+$/.test(raw.trim())) {
+    throw new Error(`${flagName} must be an integer, got "${raw}"`);
+  }
+  const num = Number.parseInt(raw.trim(), 10);
+  if (!Number.isSafeInteger(num) || num < min || num > max) {
+    throw new Error(`${flagName} must be between ${min} and ${max}, got "${raw}"`);
+  }
+  return num;
+}
+
+export function normalizeRouteList(rawRoutes) {
+  const list = Array.isArray(rawRoutes) ? rawRoutes : (rawRoutes?.routes || []);
+  const unique = new Set();
+  for (const entry of list) {
+    let raw = null;
+    if (typeof entry === 'string') raw = entry;
+    else if (entry && typeof entry === 'object') raw = entry.route || entry.path || entry.url || null;
+    if (typeof raw !== 'string') continue;
+    let routePath = raw.trim();
+    if (!routePath) continue;
+    if (/^https?:\/\//i.test(routePath)) {
+      try {
+        const u = new URL(routePath);
+        routePath = `${u.pathname}${u.search}`;
+      } catch {
+        continue;
+      }
+    }
+    if (!routePath.startsWith('/')) routePath = `/${routePath}`;
+    unique.add(routePath);
+  }
+  return [...unique];
 }
 
 export async function loadPlaywright() {

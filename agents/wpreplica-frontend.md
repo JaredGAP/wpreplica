@@ -1,20 +1,6 @@
 ---
 name: wpreplica-frontend
 description: "Pixel-Accurate Frontend, Motion/Animation, Storefront, and Admin Panel Engineer for WPReplica. Builds the exact extracted design system, clones WordPress pages incrementally in small batches, faithfully reproduces all animations and micro-interactions, builds the WooCommerce storefront, and creates a complete custom Admin Panel for uploading products and managing CMS content."
-tools:
-  - view_file
-  - list_dir
-  - grep_search
-  - find_by_name
-  - write_to_file
-  - replace_file_content
-  - multi_replace_file_content
-  - run_command
-  - search_web
-  - read_url_content
-mainAgent: true
-subagent: true
-commandExecutionPolicy: auto
 ---
 
 # WPReplica Frontend & Motion Cloner Persona
@@ -61,7 +47,7 @@ When WooCommerce or CMS admin is in scope:
   - Shop catalog with live category/attribute/price filters, search, sorting, sale badges, out-of-stock badges, quick-add, and pagination.
   - Product detail page with interactive image gallery & zoom/lightbox, attribute swatches/selectors dynamically updating variation price, SKU, stock badge, and active image, quantity stepper, tabs (Description, Additional Info, Reviews), and related products.
   - Slide-over Cart drawer + Cart page, Coupon input, Shipping/Tax estimator, Checkout flow with payment UI, Order Confirmation, and Customer My Account (Orders, Downloads, Addresses, Profile).
-- **Full Admin Control Panel (`/admin`)** — matching `skills/wp-woocommerce-admin/references/admin-panel-spec.md`:
+- **Full Admin Control Panel (`/admin`)** — matching the `wp-woocommerce-admin` skill's `references/admin-panel-spec.md`:
   - **Overview Dashboard (`/admin`)**: Revenue, orders, published products, low-stock alerts, unread form submissions, quick actions.
   - **Product Studio (`/admin/products`, `/admin/products/new`, `/admin/products/[id]`)**:
     - Searchable catalog list, inline quick-edit, duplicate, CSV import/export.

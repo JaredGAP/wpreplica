@@ -5,7 +5,8 @@ import { extractWordPressSql } from '../scripts/wp-sql-extractor.mjs';
 const SYNTHETIC_STRIPE_SECRET = ['sk', 'live', '999999999999999999999999'].join('_');
 
 const SYNTHETIC_WP_SQL = `
--- Comment with 'INSERT INTO fake' that must NOT desync parser
+--No-space-comment with 'apostrophe' and 'INSERT INTO fake' that must NOT desync parser
+CREATE TABLE \`acme-prod\`.\`wp_options\` (option_id int, option_name varchar(191), option_value longtext, autoload varchar(20));
 CREATE TABLE \`wp_redirection_items\` (
   \`id\` int NOT NULL,
   \`url\` text,
@@ -24,16 +25,18 @@ CREATE TABLE \`wp_redirection_items\` (
   \`title\` text
 );
 
-insert ignore into \`mydb\`.\`wp_options\` (\`option_id\`, \`option_name\`, \`option_value\`, \`autoload\`) VALUES
+insert /*+ NO_MERGE() */ ignore into \`acme-prod\`.\`wp_options\` VALUES
 (1, 'siteurl', 'https://acme-store.example', 'yes'),
 (2, 'home', 'https://acme-store.example', 'yes'),
-(3, 'blogname', 'Acme Store', 'yes'),
-(4, 'page_on_front', '100', 'yes'),
-(5, 'woocommerce_version', '9.4.1', 'yes'),
-(6, 'woocommerce_currency', 'EUR', 'yes'),
-(7, 'active_plugins', 'a:2:{i:0;s:27:"woocommerce/woocommerce.php";i:3;s:23:"elementor/elementor.php";}', 'yes'),
-(8, 'wp_mail_smtp', 'a:2:{s:4:"mail";a:2:{s:10:"from_email";s:23:"noreply@acme-store.test";s:9:"from_name";s:10:"Acme Store";}s:4:"smtp";a:3:{s:4:"host";s:19:"smtp.acme-store.net";s:4:"port";i:587;s:4:"pass";s:18:"SUPER_SECRET_SMTP!";}}', 'yes'),
-(9, 'woocommerce_stripe_settings', 'a:2:{s:7:"enabled";s:3:"yes";s:10:"secret_key";s:32:"${SYNTHETIC_STRIPE_SECRET}";}', 'yes');
+(3, 'blogname', 0x41636d652053746f7265, 'yes'),
+(4, 'show_on_front', 'page', 'yes'),
+(5, 'page_on_front', '100', 'yes'),
+(6, 'woocommerce_version', '9.4.1', 'yes'),
+(7, 'woocommerce_currency', 'EUR', 'yes'),
+(8, 'active_plugins', 'a:2:{i:0;s:27:"woocommerce/woocommerce.php";i:3;s:23:"elementor/elementor.php";}', 'yes'),
+(9, 'wp_mail_smtp', 'a:2:{s:4:"mail";a:2:{s:10:"from_email";s:23:"noreply@acme-store.test";s:9:"from_name";s:10:"Acme Store";}s:4:"smtp";a:3:{s:4:"host";s:19:"smtp.acme-store.net";s:4:"port";i:587;s:4:"pass";s:18:"SUPER_SECRET_SMTP!";}}', 'yes'),
+(10, 'woocommerce_stripe_settings', 'a:2:{s:7:"enabled";s:3:"yes";s:10:"secret_key";s:32:"${SYNTHETIC_STRIPE_SECRET}";}', 'yes'),
+(11, 'woocommerce-ppcp-settings', 'a:2:{s:7:"enabled";s:3:"yes";s:13:"client_secret";s:20:"paypal-client-secret";}', 'yes');
 
 REPLACE INTO \`wp_users\` (\`ID\`, \`user_login\`, \`user_pass\`, \`user_nicename\`, \`user_email\`, \`user_url\`, \`user_registered\`, \`user_activation_key\`, \`user_status\`, \`display_name\`) VALUES
 (1, 'admin', '$P$B123456789012345678901234567890', 'admin', 'admin@acme-store.test', '', '2024-01-01 00:00:00', '', 0, 'Store Admin'),
@@ -101,6 +104,11 @@ INSERT INTO \`wp_wc_orders\` (\`id\`, \`status\`, \`currency\`, \`type\`, \`tax_
 
 INSERT INTO \`wp_woocommerce_order_items\` VALUES (900, 'Aero Runner - Size 42', 'line_item', 501);
 INSERT INTO \`wp_gf_form\` VALUES (1, 'Wholesale Inquiry', '2025-01-01', '2025-01-01', 1, 0);
+INSERT INTO \`wp_gf_form_meta\` VALUES (1, '{"fields":[]}', '{}', '{"default":{"type":"message"}}', '{"admin":{"to":"sales@acme-store.test"}}');
+INSERT INTO \`wp_fluentform_forms\` VALUES (2, 'Support Ticket', 'published', '{}', '{"fields":[{"name":"email"}]}', 0, 'form', '{}', 1, '2025-01-01', '2025-01-01');
+INSERT INTO \`wp_nf3_forms\` VALUES (3, 'Newsletter', 'newsletter', '2025-01-01', '2025-01-01');
+INSERT INTO \`wp_nf3_fields\` VALUES (10, 'Email', 'email', 'email', 3, '2025-01-01', '2025-01-01');
+INSERT INTO \`wp_toString\` (\`id\`) VALUES (1);
 INSERT INTO \`wp_comments\` VALUES (700, 300, 'Clara', 'clara@acme-store.test', '', '', '2025-03-17 10:00:00', '2025-03-17 10:00:00', 'Love these sneakers!', 0, '1', '', 'review', 0, 2);
 INSERT INTO \`wp_commentmeta\` VALUES (1, 700, 'rating', '5');
 INSERT INTO \`wp_redirection_items\` VALUES (1, '/old-promo', '/old-promo', NULL, 0, 0, 12, '2025-03-01', 1, 'enabled', 'url', 301, '/product/aero-runner', 'url', 'Promo');
@@ -145,17 +153,23 @@ test('extracts real-world WP + WooCommerce HPOS + Gravity Forms + Redirection + 
   assert.equal(res.woocommerce.reviews[0].rating, 5);
   assert.equal(res.taxonomies.product_cat[0].thumbnailId, 102);
 
-  // Forms: CF7 + Gravity Forms
+  // Forms: CF7 + Gravity (with notifications/confirmations) + Fluent Forms + Ninja Forms (with fields)
+  assert.equal(res.siteOptions.blogName, 'Acme Store'); // decoded from 0x41636d652053746f7265 hex blob
   assert.ok(res.forms.some((f) => f.source === 'contact-form-7'));
-  assert.ok(res.forms.some((f) => f.source === 'gravity-forms' && f.title === 'Wholesale Inquiry'));
+  const gf = res.forms.find((f) => f.source === 'gravity-forms' && f.title === 'Wholesale Inquiry');
+  assert.ok(gf && gf.notifications?.admin?.to === 'sales@acme-store.test');
+  assert.ok(res.forms.some((f) => f.source === 'fluent-forms' && f.title === 'Support Ticket'));
+  const nf = res.forms.find((f) => f.source === 'ninja-forms' && f.title === 'Newsletter');
+  assert.equal(nf.fields.length, 1);
 
   // User billing metadata preserved; raw password hashes omitted by default
   assert.equal(res.users[1].billing.city, 'Madrid');
   assert.equal(res.users[0].legacyPasswordHash, undefined);
 
-  // Secrets scrubbed
+  // Secrets scrubbed including hyphenated PayPal Payments gateway
   assert.equal(res.smtp.wpMailSmtp.smtp.pass, '[REDACTED]');
   assert.equal(res.woocommerce.paymentGateways.woocommerce_stripe_settings.secret_key, '[REDACTED]');
+  assert.equal(res.woocommerce.paymentGateways['woocommerce-ppcp-settings'].client_secret, '[REDACTED]');
 });
 
 test('emits diagnostic warning when --prefix matches zero tables', () => {

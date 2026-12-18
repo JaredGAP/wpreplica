@@ -47,7 +47,7 @@ This exact schema is emitted by `wpreplica-judge --verdict-out` and validated by
       "route": "/about",
       "viewport": "desktop",
       "category": "broken-asset",
-      "description": "Found 1 broken images, 1 HTTP >= 400 assets, and 0 failed network requests.",
+      "description": "Found 1 broken image(s), 1 HTTP >= 400 asset(s), and 0 failed network request(s).",
       "evidence": {
         "brokenImages": ["http://localhost:3000/uploads/2023/04/team-banner.webp"],
         "httpFailures": [{ "url": "http://localhost:3000/uploads/2023/04/team-banner.webp", "status": 404 }],

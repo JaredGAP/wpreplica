@@ -19,7 +19,10 @@ import { isMainEntrypoint, requireFlagValue } from './lib/cli-utils.mjs';
 import { scrubSecrets } from './lib/secret-scrubber.mjs';
 
 const ALLOWED_PROTOCOLS = new Set(['sftp', 'ftps', 'ftps-implicit', 'ftp']);
-const WP_THUMBNAIL_REGEX = /^(.*)-(\d{2,4})x(\d{2,4})(?:@2x)?(\.(?:jpe?g|png|webp|gif|avif))$/i;
+const WP_THUMBNAIL_REGEX = /^(.+)-(\d{2,4})x(\d{2,4})(?:@2x)?(\.(?:jpe?g|png|webp|gif|avif))$/i;
+const WINDOWS_RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]|CONIN\$|CONOUT\$|CLOCK\$)(?:\.|$)/i;
+const WINDOWS_ILLEGAL_CHARS = /[<>:"|?*\x7f]/;
+const BIDI_OVERRIDE_CHARS = /[\u202A-\u202E\u2066-\u2069\u200E\u200F]/;
 
 const PLUGIN_SIGNATURES = {
   pageBuilders: [
@@ -86,8 +89,14 @@ export function resolveSafeLocalPath(baseDir, entryName) {
   if (entryName.includes('/') || entryName.includes('\\')) {
     throw new Error(`Rejected remote entry containing path separator: ${entryName}`);
   }
-  if (/^[A-Za-z]:/.test(entryName)) {
-    throw new Error(`Rejected remote entry with Windows drive prefix: ${entryName}`);
+  if (WINDOWS_ILLEGAL_CHARS.test(entryName)) {
+    throw new Error(`Rejected remote entry containing illegal filename/ADS character: ${JSON.stringify(entryName)}`);
+  }
+  if (BIDI_OVERRIDE_CHARS.test(entryName)) {
+    throw new Error(`Rejected remote entry containing Unicode Bidi override: ${JSON.stringify(entryName)}`);
+  }
+  if (WINDOWS_RESERVED_NAME.test(entryName)) {
+    throw new Error(`Rejected Windows reserved device filename: ${entryName}`);
   }
   if (entryName === '.' || entryName === '..' || /[. ]$/.test(entryName)) {
     throw new Error(`Rejected unsafe remote entry name: ${JSON.stringify(entryName)}`);
@@ -185,8 +194,40 @@ export function joinRemote(root, ...parts) {
     .flatMap((p) => String(p).replace(/\\/g, '/').split('/'))
     .filter((seg) => seg && seg !== '.');
 
+  if (segments.includes('..')) {
+    throw new Error(`Remote path traversal ("..") is not permitted: ${parts.join('/')}`);
+  }
   if (segments.length === 0) return isAbsolute ? '/' : '.';
   return isAbsolute ? `/${segments.join('/')}` : segments.join('/');
+}
+
+function parseEnvValue(rawVal) {
+  const trimmed = rawVal.trim();
+  if (trimmed.startsWith('"')) {
+    // Parse double-quoted string with JSON/dotenv escape sequences; ignore trailing `# comment` after closing quote
+    let out = '';
+    for (let i = 1; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (ch === '\\' && i + 1 < trimmed.length) {
+        const next = trimmed[i + 1];
+        if (next === 'n') out += '\n';
+        else if (next === 'r') out += '\r';
+        else if (next === 't') out += '\t';
+        else out += next;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') return out;
+      out += ch;
+    }
+    return out;
+  }
+  if (trimmed.startsWith("'")) {
+    const endQuote = trimmed.indexOf("'", 1);
+    return endQuote === -1 ? trimmed.slice(1) : trimmed.slice(1, endQuote);
+  }
+  const hashIdx = trimmed.indexOf(' #');
+  return hashIdx !== -1 ? trimmed.slice(0, hashIdx).trim() : trimmed;
 }
 
 export function loadEnvFile(envPath, { required = false } = {}) {
@@ -204,14 +245,7 @@ export function loadEnvFile(envPath, { required = false } = {}) {
       const eq = trimmed.indexOf('=');
       if (eq === -1) continue;
       const key = trimmed.slice(0, eq).trim();
-      let val = trimmed.slice(eq + 1).trim();
-      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-        val = val.slice(1, -1);
-      } else {
-        const hashIdx = val.indexOf(' #');
-        if (hashIdx !== -1) val = val.slice(0, hashIdx).trim();
-      }
-      env[key] = val;
+      env[key] = parseEnvValue(trimmed.slice(eq + 1));
     }
   }
   return env;
@@ -228,7 +262,13 @@ async function createReadOnlyRemoteClient(env) {
   const password = env.WP_PASS;
 
   const defaultPort = protocol === 'sftp' ? 22 : (protocol === 'ftps-implicit' ? 990 : 21);
-  const port = env.WP_PORT ? Number.parseInt(env.WP_PORT, 10) : defaultPort;
+  let port = defaultPort;
+  if (env.WP_PORT !== undefined && env.WP_PORT !== '') {
+    if (!/^\d+$/.test(String(env.WP_PORT).trim())) {
+      throw new Error(`Invalid WP_PORT "${env.WP_PORT}"`);
+    }
+    port = Number.parseInt(String(env.WP_PORT).trim(), 10);
+  }
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`Invalid WP_PORT "${env.WP_PORT}"`);
   }
@@ -492,9 +532,10 @@ async function pullDirRecursive(client, remoteDir, localDir, { dedupeThumbnails 
     } else {
       if (dedupeThumbnails && isWpGeneratedThumbnail(item.name, siblingFiles)) {
         const normalizedRemote = remotePath.replace(/\\/g, '/');
-        const relKey = uploadsBase && normalizedRemote.startsWith(uploadsBase)
-          ? normalizedRemote.slice(uploadsBase.length).replace(/^\/+/, '')
-          : normalizedRemote.replace(/^.*\/wp-content\/uploads\//i, '');
+        const normalizedBase = uploadsBase ? `${uploadsBase.replace(/\\/g, '/').replace(/\/+$/, '')}/` : null;
+        const relKey = normalizedBase && normalizedRemote.startsWith(normalizedBase)
+          ? normalizedRemote.slice(normalizedBase.length)
+          : normalizedRemote.replace(/^(?:.*\/)?wp-content\/uploads\//i, '');
         if (!keepSet || !keepSet.has(relKey)) {
           stats.skippedThumbnails += 1;
           continue;
@@ -530,7 +571,7 @@ function parseArgs(argv) {
 
 async function main() {
   const args = parseArgs(process.argv);
-  if (!args.command || args.help || args.command === '--help') {
+  if (!args.command || args.help || args.command === '--help' || args.command === '-h') {
     console.log([
       'WPReplica Strictly Read-Only FTP / FTPS / SFTP Inspector (wpreplica-ftp)',
       '',
@@ -571,7 +612,12 @@ async function main() {
           throw new Error(`Media manifest not found: ${args.manifest}`);
         }
         const m = JSON.parse(fs.readFileSync(args.manifest, 'utf8'));
-        keepSet = new Set((m.referencedThumbnails || []).map((p) => String(p).replace(/\\/g, '/').replace(/^\/+/, '')));
+        keepSet = new Set();
+        for (const entry of (m.referencedThumbnails || [])) {
+          const clean = String(entry).replace(/\\/g, '/').replace(/^\/+/, '');
+          keepSet.add(clean);
+          try { keepSet.add(decodeURIComponent(clean)); } catch { /* ignore invalid URI sequence */ }
+        }
       }
       const uploadsRemote = joinRemote(root, 'wp-content/uploads');
       const stats = { downloaded: 0, resumedExisting: 0, skippedThumbnails: 0, skippedSymlinks: 0, bytes: 0 };

@@ -31,8 +31,8 @@ WPReplica has **zero vendor lock-in**. It ships standard cross-harness manifests
 | :--- | :--- | :--- |
 | **Universal / OpenAI Codex / OpenCode** | `AGENTS.md` + `.agents/skills/` | `wpreplica-install --target universal --workspace /path/to/app` |
 | **Claude Code** | `.claude-plugin/plugin.json` + `.claude/agents/` + `.claude/skills/` | `wpreplica-install --target claude --workspace /path/to/app` *(or `--global`)* |
-| **Cursor** | `.cursor/rules/wpreplica.mdc` + `.agents/skills/` | `wpreplica-install --target cursor --workspace /path/to/app` |
-| **Gemini CLI** | `gemini-extension.json` + `.gemini/skills/` + `GEMINI.md` | `wpreplica-install --target gemini --workspace /path/to/app` |
+| **Cursor** | `.cursor/rules/wpreplica.mdc` + `.cursor/agents/` + `.agents/skills/` | `wpreplica-install --target cursor --workspace /path/to/app` |
+| **Gemini CLI** | `gemini-extension.json` + `.gemini/agents/` + `.gemini/skills/` + `GEMINI.md` | `wpreplica-install --target gemini --workspace /path/to/app` |
 | **Windsurf** | `.windsurf/rules/wpreplica.md` + `.agents/skills/` | `wpreplica-install --target windsurf --workspace /path/to/app` |
 | **GitHub Copilot** | `.github/copilot-instructions.md` + `.agents/skills/` | `wpreplica-install --target copilot --workspace /path/to/app` |
 | **Antigravity** | `plugin.json` + `agents/` + `skills/` + `rules/AGENTS.md` | `wpreplica-install --target antigravity --global` *(or `--workspace`)* |
@@ -92,7 +92,7 @@ wpreplica-install --target antigravity --global
 
 Open your destination workspace in **Claude Code, Cursor, Codex, Gemini CLI, Windsurf, Copilot, or Antigravity** and prompt:
 
-> *"Use WPReplica (`AGENTS.md` + `skills/wpreplica`) to clone my WordPress site into modern code. Start with Phase 0 read-only FTP triage, interview me on my target stack, and verify every phase with the browser QA Judge."*
+> *"Use WPReplica (`AGENTS.md` and the `wpreplica` skill) to clone my WordPress site into modern code. Start with Phase 0 read-only FTP triage, interview me on my target stack, and verify every phase with the browser QA Judge."*
 
 **What happens first (zero surprise downloads):**
 1. **Phase 0 (Intake)** stores your live URL and FTP/FTPS/SFTP credentials exclusively in gitignored `.wpreplica/.env.local` and verifies strictly **read-only** WordPress root access (`wpreplica-ftp test`).
@@ -161,14 +161,14 @@ flowchart TD
 | **Media, News / CPTs & SEO** | Resumable, sibling-aware thumbnail-deduplicated `/wp-content/uploads` sync (preserving every crop referenced in content via `referencedThumbnails`), alt text & captions, automatic URL rewriting, news/blog archives, pagination, comments, Yoast/RankMath SEO, and 301 redirects (including `wp_redirection_items`). |
 | **Users & Passwords** | Migrates roles (`administrator`, `shop_manager`, `editor`, `author`, `customer`) and billing/shipping profile metadata with transparent dual-hash login (`phpass $P$B...` and WP 6.8+ `$wp$2y$...` upgraded to `argon2id` on first login) or optional reset-email onboarding. |
 | **Forms & SMTP** | Contact Form 7, WPForms, Gravity Forms, Fluent Forms, Ninja Forms, Formidable, Elementor Pro Forms + WP Mail SMTP, FluentSMTP, Post SMTP, Easy WP SMTP (v1 & v2+), and `wp-config.php` `WPMS_*` constants migrated safely to `.env.local` + DB submission inbox. |
-| **WooCommerce + Custom `/admin`** | Simple, Variable, Grouped, External, Virtual & Downloadable products, attributes `pa_*`, variation matrices, sale schedules, stock/backorders, category thumbnails (`wp_termmeta`), coupons, product reviews, shipping zones, tax rates, **both HPOS (`wp_wc_orders`) & legacy orders + line items**, payment adapters—**plus a full `/admin` Product Studio** (drag-and-drop gallery uploader, variation matrix editor, orders, customers, coupons, news/pages CMS, media, form inbox, users, and SMTP settings). |
+| **WooCommerce + Custom `/admin`** | Simple, Variable, Grouped, External, Virtual & Downloadable products, attributes `pa_*`, variation matrices, sale schedules, stock/backorders, category thumbnails (`wp_termmeta`), coupons, product reviews, shipping zones, tax rates, **both HPOS (`wp_wc_orders` + `wc_orders_meta` + `wc_order_addresses`) & legacy orders + line items** (with 50 newest in `recentOrders` summary + full count), payment adapters (including `woocommerce-ppcp-settings`)—**plus a full `/admin` Product Studio** (drag-and-drop gallery uploader, variation matrix editor, orders, customers, coupons, news/pages CMS, media, form inbox, users, and SMTP settings). |
 | **Animations & Micro-Interactions** | Live Playwright telemetry extracts `:root`/`body`/`.elementor-kit-*` CSS vars (including inside `@layer`/`@media`/`@supports`), `@keyframes`, transitions, Elementor motion effects, AOS/WOW scroll reveals, GSAP/ScrollTrigger, Lenis/Locomotive Scroll, parallax, sticky headers, Swiper/Slick/Owl carousels, and Lottie JSONs. |
 
 ---
 
 ## The Adversarial Browser QA Judge
 
-Builder agents suffer from confirmation bias. **WPReplica isolates verification** in `wpreplica-judge`, pairing automated Playwright + `pixelmatch` metrics (`wpreplica-judge`) with interactive browser E2E inspection (via Playwright MCP, Chrome DevTools MCP, Cursor Browser, or built-in browser agent).
+Builder agents suffer from confirmation bias. **WPReplica isolates verification** in the `wpreplica-judge` agent persona, pairing the automated Playwright + `pixelmatch` runner (`wpreplica-judge` CLI) with interactive browser E2E inspection (via Playwright MCP, Chrome DevTools MCP, Cursor Browser, or built-in browser agent).
 
 Before Phases 4–9 can close in `.wpreplica/state.json` (enforced in code by `wpreplica-state complete-phase`), the Judge boots your local server and compares it live against your online WordPress site across **Desktop (`1440×900`)**, **Tablet (`768×1024`)**, and **Mobile (`390×844`)**:
 
@@ -177,7 +177,7 @@ Before Phases 4–9 can close in `.wpreplica/state.json` (enforced in code by `w
 | Audited Checks Executed | `> 0` (empty audits always `FAIL`) |
 | JS Console Errors & Uncaught Exceptions | `0` |
 | Broken Images (`naturalWidth === 0`), HTTP `≥ 400`, or `requestfailed` | `0` |
-| Visual Similarity (`pixelmatch` vs Live WordPress, non-white height sentinel) | `≥ 95.0%` per route & viewport |
+| Visual Similarity (`pixelmatch` vs Live WordPress, exact overlap + non-overlap diff) | `≥ 95.0%` per route & viewport |
 | Primary Font Family Match (Live vs Local `body` & `h1`) | Exact match |
 | Horizontal Overflow (Desktop, Tablet & Mobile) | `0px` |
 | In-Viewport Animations Active & Non-Stuck (`opacity: 0`) | `100%` verified |
@@ -246,9 +246,9 @@ wpreplica-state status
 
 Read our full [SECURITY.md](SECURITY.md). Every guardrail is enforced in code and covered by automated adversarial tests:
 
-1. **Zero Remote Write/Delete Primitives + Path Traversal Defense**: `scripts/ftp-inspector.mjs` exposes only read-only operations (`test`, `triage`, `read-file`, `pull-dir`, `sync-media`), strictly allowlists `WP_PROTOCOL` (preventing silent plaintext FTP downgrades), skips remote symlinks, reads files in-memory, and blocks `../` / `C:...` path traversal.
-2. **Automatic Secret Scrubbing**: `scripts/lib/secret-scrubber.mjs` redacts DB users/passwords, WordPress salts, SMTP passwords, Redsys/PayPal/Stripe/AWS/SendGrid/Resend/GitHub keys, private PEM blocks, and credential-bearing URLs—including inside arrays—while preserving non-secret metadata fields (`passwordAlgo`, `designTokens`).
-3. **Code-Enforced State Gates**: `scripts/lib/state-store.mjs` rejects raw secret patterns before persisting `.wpreplica/state.json`, blocks Phase 3+ until `planApproved === true`, blocks closing Phases 4–9 without a verified on-disk `PASS` report for that exact phase with `checksExecuted > 0`, and halts after 3 failed cycles.
+1. **Zero Remote Write/Delete Primitives + Path Traversal Defense**: `scripts/ftp-inspector.mjs` exposes only read-only operations (`test`, `triage`, `read-file`, `pull-dir`, `sync-media`), strictly allowlists `WP_PROTOCOL` (preventing silent plaintext FTP downgrades), skips remote symlinks, reads `version.php`/`style.css` in-memory during `test`/`triage` (downloading `wp-config.php` strictly to gitignored `.wpreplica/tmp/` for immediate deletion), and blocks `../`, `C:...`, Windows reserved device names (`CON`/`NUL`/`AUX`), NTFS alternate data streams, and Unicode Bidi overrides.
+2. **Automatic Secret Scrubbing**: `scripts/lib/secret-scrubber.mjs` redacts DB users/passwords (including camelCase, nested objects, arrays, and numeric values), WordPress salts, SMTP passwords, Redsys/PayPal/Stripe/AWS/SendGrid/Resend/GitHub keys, JWTs, `Bearer`/`Basic` headers, private PEM blocks, and credential-bearing URLs (including password-only `redis://:pass@host`)—while preserving non-secret metadata fields (`passwordAlgo`, `designTokens`).
+3. **Code-Enforced State Gates**: `scripts/lib/state-store.mjs` rejects raw secret patterns before persisting `.wpreplica/state.json`, blocks Phase 3+ until `planApproved === true`, blocks closing Phases 4–9 until all registered batches are `done` and an on-disk (symlink-contained) `PASS` report declares `phase === <N>` and `summary.checksExecuted > 0`, and halts after 3 failed cycles.
 4. **Zero-Spam SMTP QA**: Outbound form and order confirmation tests default to local capture (`SMTP_CAPTURE_MODE=local`) so real business emails and customers are never emailed during QA.
 
 ---
