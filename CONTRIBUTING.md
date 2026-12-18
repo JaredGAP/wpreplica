@@ -1,14 +1,16 @@
 # Contributing to WPReplica
 
-Thank you for your interest in improving **WPReplica**! We welcome pull requests for new WordPress page-builder extractors, form/SMTP plugin adapters, WooCommerce extensions, target stack blueprints, and QA judge assertions.
+Thank you for your interest in improving **WPReplica**! We welcome pull requests for new WordPress page-builder extractors, form/SMTP plugin adapters, WooCommerce extensions, target stack blueprints, harness adapters, and QA judge assertions.
 
 ## Repository Layout
 
-- `plugin.json` — Official Antigravity plugin manifest (strict schema; no unknown top-level keys).
-- `rules/AGENTS.md` — Always-on operational guardrails loaded while the plugin is enabled.
-- `agents/` — Specialized agent personas (Orchestrator, Inspector, Backend, Frontend, Judge).
-- `skills/` — Modular progressive-disclosure runbooks and deep technical references.
-- `scripts/` — Deterministic Node.js ESM CLI helpers (zero raw dump flooding into LLM context).
+- `AGENTS.md` & `rules/AGENTS.md` — Harness-agnostic operational guardrails (auto-discovered by Codex, Cursor, Windsurf, Copilot, Gemini CLI, Claude Code, and Antigravity).
+- `.claude-plugin/plugin.json` — Claude Code plugin manifest.
+- `gemini-extension.json` — Gemini CLI extension manifest.
+- `plugin.json` — Antigravity plugin manifest (strict schema; no unknown top-level keys).
+- `agents/` — Five specialized agent personas (Orchestrator, Inspector, Backend, Frontend, Judge).
+- `skills/` — Seven open-standard Agent Skills (`SKILL.md` + `references/`) for progressive disclosure.
+- `scripts/` — Deterministic Node.js ESM CLI toolkit (`wpreplica-ftp`, `wpreplica-wpconfig`, `wpreplica-sql`, `wpreplica-motion`, `wpreplica-judge`, `wpreplica-state`, `wpreplica-install`).
 - `tests/` — Automated Node.js test suite (`node --test`).
 
 ## Development Workflow
@@ -22,7 +24,7 @@ Thank you for your interest in improving **WPReplica**! We welcome pull requests
    npm install
    ```
 3. Make your changes following these standards:
-   - Keep all repository files, agent prompts, skills, code comments, and docs in **English**.
+   - Keep all repository files, agent prompts, skills, code comments, and docs in **English** and **harness-agnostic** (never lock instructions to a single vendor IDE).
    - Never add write/delete FTP operations to `scripts/ftp-inspector.mjs`.
    - Pass all sensitive parsed outputs through `scripts/lib/secret-scrubber.mjs`.
    - Keep each `SKILL.md` concise; place bulky matrices and specs in `references/`.

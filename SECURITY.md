@@ -2,16 +2,18 @@
 
 ## Core Security Guarantees in WPReplica
 
-Cloning a live WordPress server involves sensitive credentials (FTP/SFTP accounts, MySQL passwords, `wp-config.php` salts, SMTP credentials, and payment gateway keys). WPReplica enforces strict defense-in-depth rules at both the prompt/rule layer and the deterministic script layer:
+Cloning a live WordPress server involves sensitive credentials (FTP/SFTP accounts, MySQL passwords, `wp-config.php` salts, SMTP credentials, and payment gateway keys). WPReplica enforces strict defense-in-depth rules at both the agent-guardrail layer (`AGENTS.md`) and the deterministic Node.js script layer:
 
-1. **Strictly Read-Only Remote Access**:
-   `scripts/ftp-inspector.mjs` intentionally exposes **only read-only primitives** (`test`, `list`, `triage`, `read-file`, `sync-media`). Write, upload, rename, permission-change, and delete operations do not exist in the client wrapper.
-2. **Secret Isolation**:
-   All credentials must live exclusively in `.wpreplica/.env.local` (gitignored). `scripts/lib/secret-scrubber.mjs` automatically redacts passwords, keys, auth salts, and tokens before outputs reach logs, JSON manifests, or agent context.
-3. **Safe User Password Migration**:
+1. **Strictly Read-Only Remote Access & Traversal Defense**:
+   `scripts/ftp-inspector.mjs` (`wpreplica-ftp`) intentionally exposes **only read-only commands** (`test`, `triage`, `read-file`, `pull-dir`, `sync-media`). Write, upload, rename, mkdir, permission-change, and delete methods do not exist. It allowlists `WP_PROTOCOL` (`sftp`, `ftps`, `ftps-implicit`, `ftp`) to prevent silent plaintext FTP downgrades, skips remote symlinks, reads config files in-memory without writing temp files to CWD, and validates every downloaded filename against path traversal (`../`, `..\`, Windows drive prefixes).
+2. **Secret Isolation & Redaction**:
+   All credentials live exclusively in `.wpreplica/.env.local` (gitignored). `wpreplica-wpconfig --sync-db-env .wpreplica/.env.local` extracts DB settings directly to `.env.local` without printing secrets to stdout, and `scripts/lib/secret-scrubber.mjs` automatically redacts passwords, DB users, auth salts, payment secrets, API keys, and credential-bearing URLs (including arrays under sensitive keys) before outputs reach manifests or LLM context.
+3. **Code-Enforced Phase & Verdict Gates**:
+   `scripts/lib/state-store.mjs` (`wpreplica-state`) rejects raw secret patterns before persisting `.wpreplica/state.json`, blocks Phase 3+ until `planApproved === true`, blocks closing Phases 4–9 without an on-disk `PASS` verdict matching the phase and executing `> 0` checks, and escalates to the user after 3 failed Judge cycles.
+4. **Safe User Password Migration**:
    WPReplica never stores plaintext passwords or weakens hashing algorithms. Migrated WordPress hashes (`phpass` `$P$B...` and WordPress 6.8+ `$wp$2y$...`) are either verified transparently and upgraded to Argon2id/bcrypt on first login or replaced via a forced password-reset email flow.
-4. **Safe SMTP Verification**:
-   During Phase 7 and QA Judge testing, outbound form emails default to a local SMTP capture sink (e.g., Mailpit or local mock transport) so real business recipients and customers never receive test spam.
+5. **Safe SMTP Verification**:
+   During Phase 7 and QA Judge testing, outbound form emails default to a local SMTP capture sink (`SMTP_CAPTURE_MODE=local`, e.g., Mailpit or local capture log) so real business recipients and customers never receive test spam.
 
 ## Reporting a Vulnerability
 

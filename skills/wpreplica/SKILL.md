@@ -18,7 +18,7 @@ Use this skill to drive an end-to-end, high-fidelity WordPress-to-Code migration
 | :--- | :--- | :--- | :--- |
 | **0. Intake** | `wpreplica-orchestrator` + `wpreplica-inspector` | Collect live URL + FTP/SFTP creds in `.wpreplica/.env.local`, test read-only access | Read-only connection PASS |
 | **1. Triage** | `wpreplica-inspector` | Lightweight inventory: WP version, theme, plugins, page builder, WooCommerce, SMTP/Forms, DB access path | `triage-summary.json` written |
-| **2. Interview & Plan** | `wpreplica-orchestrator` | Run structured `ask_question` rounds using [Stack Interview Matrix](./references/stack-interview-matrix.md) & author `MIGRATION_PLAN.md` | **Explicit User Approval** |
+| **2. Interview & Plan** | `wpreplica-orchestrator` | Run structured interview rounds using [Stack Interview Matrix](./references/stack-interview-matrix.md) & author `MIGRATION_PLAN.md` | **Explicit User Approval** |
 | **3. Deep Forensics** | `wpreplica-inspector` | Chunked deterministic extraction of SQL/PHP-serialized data, active theme, deduplicated media, design tokens & motion telemetry | All `.wpreplica/manifests/*.json` valid |
 | **4. Foundation** | `wpreplica-backend` + `wpreplica-frontend` | Target scaffold, design system, DB schema, Auth/RBAC, WP password migration, idempotent ETL | **Judge Gate #1 PASS** |
 | **5. Pages & Motion** | `wpreplica-frontend` | Clone header, footer & pages in batches of 2–3 with full animations & responsive breakpoints | **Judge Gate #2 PASS (per batch)** |
@@ -29,7 +29,7 @@ Use this skill to drive an end-to-end, high-fidelity WordPress-to-Code migration
 
 ## State Persistence & Resumability
 
-Always track state in `.wpreplica/state.json` following [State Schema](./references/state-schema.md). Never overwrite state manually without preserving prior phase verdicts; use `scripts/lib/state-store.mjs` for atomic updates.
+Always track state in `.wpreplica/state.json` following [State Schema](./references/state-schema.md). Never overwrite state manually without preserving prior phase verdicts; use `wpreplica-state` (`scripts/state-cli.mjs`) for atomic updates.
 
 Before starting any new session in an existing workspace:
 1. Check if `.wpreplica/state.json` exists.

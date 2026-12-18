@@ -1,0 +1,21 @@
+{
+  "name": "wpreplica",
+  "version": "1.1.0",
+  "description": "Universal multi-agent WordPress-to-Code cloning suite: read-only FTP/SFTP & DB forensics, media, news, users, forms & SMTP, WooCommerce + custom /admin panel, animations, and an adversarial browser QA judge.",
+  "author": {
+    "name": "JaredGAP",
+    "url": "https://github.com/JaredGAP"
+  },
+  "homepage": "https://github.com/JaredGAP/wpreplica",
+  "repository": "https://github.com/JaredGAP/wpreplica",
+  "license": "MIT",
+  "keywords": [
+    "wordpress",
+    "woocommerce",
+    "migration",
+    "ai-agents",
+    "claude-code",
+    "agent-skills",
+    "playwright"
+  ]
+}

@@ -1,4 +1,4 @@
-# WPReplica QA Judge Parity Rubric & Verdict Format
+# WPReplica QA Judge Parity Rubric & Canonical Verdict Schema
 
 ## Blocking Gate Criteria
 
@@ -6,18 +6,21 @@ Every criterion below is **mandatory** for a `PASS` verdict. A single blocking f
 
 | Dimension | Metric | PASS Threshold | Severity on Fail |
 | :--- | :--- | :--- | :--- |
+| **Non-Empty Audit** | `summary.checksExecuted` | `> 0` | Critical (Blocking) |
 | **Runtime Stability** | JS console errors & uncaught page exceptions | `0` | Critical (Blocking) |
-| **Asset Integrity** | Broken `<img>` (`naturalWidth === 0`) or HTTP `>= 400` subresources | `0` | Critical (Blocking) |
-| **Visual Parity** | Pixel similarity vs Live WordPress (`1440px`, `768px`, `390px`) | `>= 95.0%` per route/viewport* | High (Blocking) |
-| **Responsive Hygiene** | Horizontal overflow (`scrollWidth - innerWidth`) at `390px` | `0px` | High (Blocking) |
-| **Design Tokens** | Primary loaded web font family & brand surface/accent hexes | Exact match | High (Blocking) |
-| **Animations & Motion** | Cataloged scroll/hover/slider animations active & zero elements stuck at `opacity: 0` | `100%` verified | High (Blocking) |
-| **Functional E2E** | Auth login, Forms + SMTP capture, Storefront cart/variations, `/admin` Product CRUD | `100%` scenarios pass | Critical (Blocking) |
-| **SEO & Redirects** *(Phase 6+)* | `<title>`, meta description, OG tags, canonical, `sitemap.xml`, 301 rules | `100%` present | Medium/High (Blocking) |
+| **Asset Integrity** | Broken `<img>` (`naturalWidth === 0`), HTTP `>= 400`, or `requestfailed` | `0` | Critical (Blocking) |
+| **Visual Parity** | `pixelmatch` similarity vs Live WordPress (`desktop`, `tablet`, `mobile`) | `>= 95.0%` per route/viewport\* | High (Blocking) |
+| **Responsive Hygiene** | Horizontal overflow (`scrollWidth - innerWidth`) across all 3 viewports | `0px` | High (Blocking) |
+| **Typography Parity** | Primary computed `body` and `h1` font family match (Live vs Local) | Exact match | High (Blocking) |
+| **Animations & Motion** | Cataloged scroll/hover/slider animations active & zero in-viewport elements stuck at `opacity: 0` | `100%` verified | High (Blocking) |
+| **Functional E2E** | Auth login, Forms + local SMTP capture, Storefront cart/variations, `/admin` Product CRUD | `100%` scenarios pass | Critical (Blocking) |
+| **SEO & Redirects** *(Phase 6+)* | `<title>`, meta description, OG tags, canonical, `sitemap.xml`, 301 rules | `100%` present | High (Blocking) |
 
 *\*Note on Dynamic Regions*: If a route contains live volatile elements (e.g., third-party cookie popups, real-time timestamps, live ad banners), the Judge may mask those exact selectors via `--mask-selectors` and document the masked selectors explicitly in the verdict report. Never mask core layout, hero, typography, or product regions.
 
-## Required JSON Verdict Schema (`.wpreplica/reports/phase-<N>-verdict.json`)
+## Canonical JSON Verdict Schema (`.wpreplica/reports/phase-<N>-verdict.json`)
+
+This exact schema is emitted by `wpreplica-judge --verdict-out` and validated by `wpreplica-state complete-phase`:
 
 ```json
 {
@@ -28,12 +31,13 @@ Every criterion below is **mandatory** for a `PASS` verdict. A single blocking f
   "verdict": "FAIL",
   "summary": {
     "routesChecked": 2,
+    "checksExecuted": 6,
     "minVisualSimilarity": 91.4,
+    "requiredVisualSimilarity": 95,
     "consoleErrors": 0,
     "brokenAssets": 1,
-    "mobileOverflowPx": 0,
-    "functionalChecksPassed": 4,
-    "functionalChecksTotal": 4
+    "maxOverflowPx": 0,
+    "maxMobileOverflowPx": 0
   },
   "defects": [
     {
@@ -41,16 +45,15 @@ Every criterion below is **mandatory** for a `PASS` verdict. A single blocking f
       "severity": "critical",
       "owner": "wpreplica-frontend",
       "route": "/about",
-      "viewport": "desktop-1440",
+      "viewport": "desktop",
       "category": "broken-asset",
-      "description": "Team hero image returned 404 (/uploads/2023/04/team-banner.webp missing).",
+      "description": "Found 1 broken images, 1 HTTP >= 400 assets, and 0 failed network requests.",
       "evidence": {
-        "liveScreenshot": ".wpreplica/reports/phase-5/live-about-desktop.png",
-        "localScreenshot": ".wpreplica/reports/phase-5/local-about-desktop.png",
-        "diffScreenshot": ".wpreplica/reports/phase-5/diff-about-desktop.png",
-        "selector": "section.hero img.team-photo"
+        "brokenImages": ["http://localhost:3000/uploads/2023/04/team-banner.webp"],
+        "httpFailures": [{ "url": "http://localhost:3000/uploads/2023/04/team-banner.webp", "status": 404 }],
+        "failedRequests": []
       },
-      "remediation": "Verify filename case and sync missing asset from media-manifest.json into public/uploads/2023/04/."
+      "remediation": "Verify migrated media paths and API routes return HTTP 200 and valid image binaries."
     }
   ]
 }

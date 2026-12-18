@@ -3,16 +3,23 @@
  * Strictly READ-ONLY WordPress FTP / FTPS / SFTP Forensic Inspector.
  *
  * SECURITY DESIGN:
- * This module intentionally contains ZERO write, upload, rename, chmod, or
- * delete operations against the remote server.
+ * - Exposes ZERO remote write, upload, rename, chmod, mkdir, or delete primitives.
+ * - Strictly allowlists `WP_PROTOCOL` (`sftp`, `ftps`, `ftps-implicit`, `ftp`) —
+ *   no silent plaintext downgrade on typos.
+ * - Enforces strict local path containment (`resolveSafeLocalPath`) blocking path
+ *   traversal (`../`, `..\\`, Windows drive-letter prefixes `C:...`, control chars).
+ * - Skips remote symlinks on both FTP and SFTP.
+ * - Reads text files purely in-memory via Node Writable streams (zero temp files in CWD).
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { Writable } from 'node:stream';
+import { isMainEntrypoint, requireFlagValue } from './lib/cli-utils.mjs';
 import { scrubSecrets } from './lib/secret-scrubber.mjs';
 
-const WP_THUMBNAIL_REGEX = /-\d{2,4}x\d{2,4}(?:@2x)?\.(jpe?g|png|webp|gif|avif)$/i;
+const ALLOWED_PROTOCOLS = new Set(['sftp', 'ftps', 'ftps-implicit', 'ftp']);
+const WP_THUMBNAIL_REGEX = /^(.*)-(\d{2,4})x(\d{2,4})(?:@2x)?(\.(?:jpe?g|png|webp|gif|avif))$/i;
 
 const PLUGIN_SIGNATURES = {
   pageBuilders: [
@@ -55,6 +62,8 @@ const PLUGIN_SIGNATURES = {
   ]
 };
 
+const THEME_BUILDERS = new Set(['bricks', 'divi', 'avada', 'enfold', 'salient', 'flatsome', 'betheme']);
+
 const BACKUP_SCAN_PATHS = [
   'wp-content/updraft',
   'wp-content/backups-dup-lite',
@@ -63,8 +72,54 @@ const BACKUP_SCAN_PATHS = [
   'wp-content/ai1wm-backups'
 ];
 
-export function isWpGeneratedThumbnail(filePath) {
-  return WP_THUMBNAIL_REGEX.test(path.basename(filePath));
+/**
+ * Validates that a remote entry name maps strictly inside `baseDir` without
+ * path traversal, drive-letter injection, null bytes, or Windows trailing dots/spaces.
+ */
+export function resolveSafeLocalPath(baseDir, entryName) {
+  if (typeof entryName !== 'string' || entryName.length === 0) {
+    throw new Error('Rejected empty remote entry name');
+  }
+  if (/[\x00-\x1f]/.test(entryName)) {
+    throw new Error(`Rejected remote entry containing control characters: ${JSON.stringify(entryName)}`);
+  }
+  if (entryName.includes('/') || entryName.includes('\\')) {
+    throw new Error(`Rejected remote entry containing path separator: ${entryName}`);
+  }
+  if (/^[A-Za-z]:/.test(entryName)) {
+    throw new Error(`Rejected remote entry with Windows drive prefix: ${entryName}`);
+  }
+  if (entryName === '.' || entryName === '..' || /[. ]$/.test(entryName)) {
+    throw new Error(`Rejected unsafe remote entry name: ${JSON.stringify(entryName)}`);
+  }
+
+  const absBase = path.resolve(baseDir);
+  const absTarget = path.resolve(absBase, entryName);
+  const rel = path.relative(absBase, absTarget);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Path traversal blocked for remote entry: ${entryName}`);
+  }
+  return absTarget;
+}
+
+/**
+ * Detects WordPress auto-generated thumbnail crops (`-300x200.webp`).
+ * When `siblingFileNames` (Set of lowercase filenames in the same directory) is provided,
+ * only treats a file as a generated thumbnail if an unsuffixed original (`base.ext` or
+ * `base-scaled.ext`) also exists—preventing accidental skipping of original images named
+ * e.g. `hero-1920x1080.webp`.
+ */
+export function isWpGeneratedThumbnail(filePath, siblingFileNames = null) {
+  const base = path.basename(filePath);
+  const match = base.match(WP_THUMBNAIL_REGEX);
+  if (!match) return false;
+  if (!siblingFileNames) return true;
+  const [, stem, , , ext] = match;
+  const lower = (s) => s.toLowerCase();
+  return (
+    siblingFileNames.has(lower(`${stem}${ext}`)) ||
+    siblingFileNames.has(lower(`${stem}-scaled${ext}`))
+  );
 }
 
 export function parseWpVersionPhp(phpText) {
@@ -82,21 +137,28 @@ export function parseThemeStyleHeader(cssText, slug = '') {
     slug,
     name: extract('Theme Name') || slug,
     version: extract('Version'),
-    template: extract('Template'), // Non-null means this is a child theme
+    template: extract('Template'),
     textDomain: extract('Text Domain'),
     author: extract('Author')
   };
 }
 
-export function classifyWordPressPlugins(slugs) {
-  const lowerSet = new Set(slugs.map((s) => s.toLowerCase()));
+export function classifyWordPressPlugins(slugs, themeSlugs = []) {
+  const uniqueSlugs = [...new Set(slugs)].sort();
+  const lowerSet = new Set(uniqueSlugs.map((s) => s.toLowerCase()));
   const detected = {};
   for (const [category, knownList] of Object.entries(PLUGIN_SIGNATURES)) {
     detected[category] = knownList.filter((sig) => lowerSet.has(sig));
   }
+  for (const t of themeSlugs) {
+    const low = t.toLowerCase();
+    if (THEME_BUILDERS.has(low) && !detected.pageBuilders.includes(`theme:${low}`)) {
+      detected.pageBuilders.push(`theme:${low}`);
+    }
+  }
   return {
-    totalPlugins: slugs.length,
-    slugs: [...slugs].sort(),
+    totalPlugins: uniqueSlugs.length,
+    slugs: uniqueSlugs,
     detected,
     hasWooCommerce: lowerSet.has('woocommerce'),
     hasFormPlugin: detected.forms.length > 0 || lowerSet.has('elementor-pro'),
@@ -104,19 +166,50 @@ export function classifyWordPressPlugins(slugs) {
   };
 }
 
-export function loadEnvFile(envPath) {
+export function validateProtocol(rawProtocol) {
+  const protocol = String(rawProtocol || 'ftps').trim().toLowerCase();
+  if (!ALLOWED_PROTOCOLS.has(protocol)) {
+    throw new Error(
+      `Unsupported WP_PROTOCOL "${rawProtocol}". Allowed protocols: ${[...ALLOWED_PROTOCOLS].join(', ')}. ` +
+      'Refusing to silently downgrade to plaintext FTP.'
+    );
+  }
+  return protocol;
+}
+
+export function joinRemote(root, ...parts) {
+  const rawRoot = String(root || '/').replace(/\\/g, '/').trim();
+  const isAbsolute = rawRoot.startsWith('/');
+  const segments = [rawRoot, ...parts]
+    .filter(Boolean)
+    .flatMap((p) => String(p).replace(/\\/g, '/').split('/'))
+    .filter((seg) => seg && seg !== '.');
+
+  if (segments.length === 0) return isAbsolute ? '/' : '.';
+  return isAbsolute ? `/${segments.join('/')}` : segments.join('/');
+}
+
+export function loadEnvFile(envPath, { required = false } = {}) {
   const env = { ...process.env };
-  if (envPath && fs.existsSync(envPath)) {
+  if (envPath) {
+    if (!fs.existsSync(envPath)) {
+      if (required) throw new Error(`Env file not found: ${envPath}`);
+      return env;
+    }
     const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
     for (const line of lines) {
-      const trimmed = line.trim();
+      let trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
+      if (trimmed.startsWith('export ')) trimmed = trimmed.slice(7).trim();
       const eq = trimmed.indexOf('=');
       if (eq === -1) continue;
       const key = trimmed.slice(0, eq).trim();
       let val = trimmed.slice(eq + 1).trim();
       if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
         val = val.slice(1, -1);
+      } else {
+        const hashIdx = val.indexOf(' #');
+        if (hashIdx !== -1) val = val.slice(0, hashIdx).trim();
       }
       env[key] = val;
     }
@@ -124,25 +217,21 @@ export function loadEnvFile(envPath) {
   return env;
 }
 
-function joinRemote(...parts) {
-  const cleaned = parts
-    .filter(Boolean)
-    .map((p) => String(p).replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))
-    .filter(Boolean);
-  return `/${cleaned.join('/')}`;
-}
-
 /**
  * Factory returning a STRICTLY READ-ONLY remote filesystem adapter.
- * Exposes ONLY: list(dir), downloadToFile(remote, local), readText(remote), close().
+ * Exposes ONLY: protocol, list(dir), downloadToFile(remote, local), readText(remote), close().
  */
 async function createReadOnlyRemoteClient(env) {
-  const protocol = (env.WP_PROTOCOL || 'ftps').toLowerCase();
-  const host = env.WP_HOST;
-  const user = env.WP_USER;
+  const protocol = validateProtocol(env.WP_PROTOCOL);
+  const host = env.WP_HOST?.trim();
+  const user = env.WP_USER?.trim();
   const password = env.WP_PASS;
-  const port = env.WP_PORT ? Number.parseInt(env.WP_PORT, 10) : (protocol === 'sftp' ? 22 : 21);
 
+  const defaultPort = protocol === 'sftp' ? 22 : (protocol === 'ftps-implicit' ? 990 : 21);
+  const port = env.WP_PORT ? Number.parseInt(env.WP_PORT, 10) : defaultPort;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid WP_PORT "${env.WP_PORT}"`);
+  }
   if (!host || !user) {
     throw new Error('Missing WP_HOST or WP_USER in env file.');
   }
@@ -151,8 +240,14 @@ async function createReadOnlyRemoteClient(env) {
     const { default: SftpClient } = await import('ssh2-sftp-client');
     const sftp = new SftpClient();
     const connectOpts = { host, port, username: user };
-    if (env.WP_PRIVATE_KEY_PATH && fs.existsSync(env.WP_PRIVATE_KEY_PATH)) {
+    if (env.WP_PRIVATE_KEY_PATH) {
+      if (!fs.existsSync(env.WP_PRIVATE_KEY_PATH)) {
+        throw new Error(`WP_PRIVATE_KEY_PATH does not exist: ${env.WP_PRIVATE_KEY_PATH}`);
+      }
       connectOpts.privateKey = fs.readFileSync(env.WP_PRIVATE_KEY_PATH);
+      if (env.WP_PRIVATE_KEY_PASSPHRASE) {
+        connectOpts.passphrase = env.WP_PRIVATE_KEY_PASSPHRASE;
+      }
     } else {
       connectOpts.password = password;
     }
@@ -165,6 +260,7 @@ async function createReadOnlyRemoteClient(env) {
         return items.map((it) => ({
           name: it.name,
           isDirectory: it.type === 'd',
+          isSymbolicLink: it.type === 'l',
           size: Number(it.size || 0)
         }));
       },
@@ -182,17 +278,20 @@ async function createReadOnlyRemoteClient(env) {
     });
   }
 
-  // FTP / FTPS via basic-ftp
   const { Client } = await import('basic-ftp');
   const client = new Client(30_000);
   client.ftp.verbose = false;
+  if (env.WP_ALLOW_SEPARATE_TRANSFER_HOST === 'true') {
+    client.allowSeparateTransferHost = true;
+  }
+  const secureMode = protocol === 'ftps-implicit' ? 'implicit' : (protocol === 'ftps' ? true : false);
   await client.access({
     host,
     port,
     user,
     password,
-    secure: protocol === 'ftps' ? true : false,
-    secureOptions: protocol === 'ftps' ? { rejectUnauthorized: env.WP_TLS_INSECURE !== 'true' } : undefined
+    secure: secureMode,
+    secureOptions: secureMode ? { rejectUnauthorized: env.WP_TLS_INSECURE !== 'true' } : undefined
   });
 
   return Object.freeze({
@@ -201,7 +300,8 @@ async function createReadOnlyRemoteClient(env) {
       const items = await client.list(remoteDir);
       return items.map((it) => ({
         name: it.name,
-        isDirectory: it.isDirectory,
+        isDirectory: Boolean(it.isDirectory),
+        isSymbolicLink: Boolean(it.isSymbolicLink),
         size: Number(it.size || 0)
       }));
     },
@@ -210,14 +310,15 @@ async function createReadOnlyRemoteClient(env) {
       await client.downloadTo(localFile, remoteFile);
     },
     async readText(remoteFile) {
-      const tmp = path.join(process.cwd(), '.wpreplica', 'tmp', `read-${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`);
-      fs.mkdirSync(path.dirname(tmp), { recursive: true });
-      try {
-        await client.downloadTo(tmp, remoteFile);
-        return fs.readFileSync(tmp, 'utf8');
-      } finally {
-        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-      }
+      const chunks = [];
+      const sink = new Writable({
+        write(chunk, _enc, cb) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          cb();
+        }
+      });
+      await client.downloadTo(sink, remoteFile);
+      return Buffer.concat(chunks).toString('utf8');
     },
     async close() {
       client.close();
@@ -236,17 +337,30 @@ async function safeList(client, dir) {
 async function cmdTest(client, root) {
   const entries = await client.list(root);
   const names = new Set(entries.map((e) => e.name));
+  let wpVersion = null;
+  let hasVersionPhp = false;
+  if (names.has('wp-includes')) {
+    try {
+      const txt = await client.readText(joinRemote(root, 'wp-includes/version.php'));
+      wpVersion = parseWpVersionPhp(txt);
+      hasVersionPhp = Boolean(wpVersion);
+    } catch {
+      hasVersionPhp = false;
+    }
+  }
   const markers = {
     wpConfig: names.has('wp-config.php'),
     wpContent: names.has('wp-content'),
-    wpIncludes: names.has('wp-includes')
+    wpIncludes: names.has('wp-includes'),
+    wpVersionPhp: hasVersionPhp
   };
   return {
     connected: true,
     mode: 'READ_ONLY',
     protocol: client.protocol,
     remoteRoot: root,
-    isWordPressRoot: markers.wpConfig && markers.wpContent,
+    isWordPressRoot: markers.wpConfig && markers.wpContent && markers.wpIncludes,
+    wordpressVersion: wpVersion,
     markers,
     rootEntryCount: entries.length
   };
@@ -264,10 +378,10 @@ async function cmdTriage(client, root) {
     wpVersion = null;
   }
 
-  // Themes (read style.css header only — lightweight!)
+  // Installed themes (style.css header only — note: active theme is confirmed via wp_options in Phase 3 SQL)
   const themeEntries = (await safeList(client, joinRemote(root, 'wp-content/themes'))) || [];
   const themes = [];
-  for (const entry of themeEntries.filter((e) => e.isDirectory && !e.name.startsWith('.'))) {
+  for (const entry of themeEntries.filter((e) => e.isDirectory && !e.isSymbolicLink && !e.name.startsWith('.'))) {
     try {
       const css = await client.readText(joinRemote(root, 'wp-content/themes', entry.name, 'style.css'));
       themes.push(parseThemeStyleHeader(css, entry.name));
@@ -276,17 +390,21 @@ async function cmdTriage(client, root) {
     }
   }
 
-  // Plugins (slugs only — lightweight!)
+  // Plugins & mu-plugins (directory slugs)
   const pluginEntries = (await safeList(client, joinRemote(root, 'wp-content/plugins'))) || [];
+  const muPluginEntries = (await safeList(client, joinRemote(root, 'wp-content/mu-plugins'))) || [];
   const pluginSlugs = pluginEntries
     .filter((e) => !e.name.startsWith('.') && e.name !== 'index.php')
     .map((e) => e.name.replace(/\.php$/i, ''));
-  const plugins = classifyWordPressPlugins(pluginSlugs);
+  const muPlugins = muPluginEntries
+    .filter((e) => !e.name.startsWith('.') && e.name !== 'index.php')
+    .map((e) => e.name);
+  const plugins = classifyWordPressPlugins(pluginSlugs, themes.map((t) => t.slug));
 
-  // Check backup candidates (read-only listing)
+  // Backup candidates (read-only listing)
   const backupCandidates = [];
   for (const e of rootEntries) {
-    if (!e.isDirectory && /\.(sql|sql\.gz|wpress)$/i.test(e.name)) {
+    if (!e.isDirectory && !e.isSymbolicLink && /\.(sql|sql\.gz|wpress|zip|tar\.gz)$/i.test(e.name)) {
       backupCandidates.push({ path: e.name, sizeBytes: e.size });
     }
   }
@@ -294,23 +412,35 @@ async function cmdTriage(client, root) {
     const list = await safeList(client, joinRemote(root, rel));
     if (!list) continue;
     for (const item of list) {
-      if (!item.isDirectory && /\.(sql|gz|zip|wpress)$/i.test(item.name)) {
+      if (!item.isDirectory && !item.isSymbolicLink && /\.(sql|gz|zip|wpress)$/i.test(item.name)) {
         backupCandidates.push({ path: `${rel}/${item.name}`, sizeBytes: item.size });
       }
     }
   }
 
-  // Shallow uploads inventory (year folders -> count sample without downloading binaries)
+  // Bounded uploads inventory (covers both YYYY/MM and flat top-level files without downloading binaries)
   const uploadsRoot = (await safeList(client, joinRemote(root, 'wp-content/uploads'))) || [];
   const uploadYears = uploadsRoot.filter((e) => e.isDirectory && /^\d{4}$/.test(e.name)).map((e) => e.name).sort();
   let estimatedFiles = 0;
   let estimatedBytes = 0;
+  let scannedDirs = 0;
+  const MAX_TRIAGE_DIRS = 120;
+
+  for (const entry of uploadsRoot) {
+    if (!entry.isDirectory && !entry.isSymbolicLink) {
+      estimatedFiles += 1;
+      estimatedBytes += entry.size;
+    }
+  }
   for (const yr of uploadYears) {
+    if (scannedDirs >= MAX_TRIAGE_DIRS) break;
     const months = (await safeList(client, joinRemote(root, 'wp-content/uploads', yr))) || [];
     for (const mo of months.filter((m) => m.isDirectory && /^\d{2}$/.test(m.name))) {
+      if (scannedDirs >= MAX_TRIAGE_DIRS) break;
+      scannedDirs += 1;
       const files = (await safeList(client, joinRemote(root, 'wp-content/uploads', yr, mo.name))) || [];
       for (const f of files) {
-        if (!f.isDirectory) {
+        if (!f.isDirectory && !f.isSymbolicLink) {
           estimatedFiles += 1;
           estimatedBytes += f.size;
         }
@@ -324,10 +454,13 @@ async function cmdTriage(client, root) {
     remoteRoot: root,
     wordpressVersion: wpVersion,
     rootEntries: rootNames.sort(),
-    themes,
+    installedThemes: themes,
+    muPlugins,
     plugins,
     uploadsEstimate: {
       yearFolders: uploadYears,
+      scannedMonthDirs: scannedDirs,
+      truncatedByDirCap: scannedDirs >= MAX_TRIAGE_DIRS,
       estimatedFiles,
       estimatedSizeMB: Number((estimatedBytes / (1024 * 1024)).toFixed(2))
     },
@@ -335,18 +468,33 @@ async function cmdTriage(client, root) {
   });
 }
 
-async function pullDirRecursive(client, remoteDir, localDir, { dedupeThumbnails = false, keepSet = null, stats }) {
-  const entries = (await safeList(client, remoteDir)) || [];
+async function pullDirRecursive(client, remoteDir, localDir, { dedupeThumbnails = false, keepSet = null, uploadsBase = null, stats }) {
+  // Propagate listing errors instead of silently succeeding with 0 files
+  const entries = await client.list(remoteDir);
   fs.mkdirSync(localDir, { recursive: true });
+
+  const siblingFiles = new Set(
+    entries.filter((e) => !e.isDirectory && !e.isSymbolicLink).map((e) => e.name.toLowerCase())
+  );
+
   for (const item of entries) {
     if (item.name === '.' || item.name === '..' || item.name === 'node_modules' || item.name === '.git') continue;
+    if (item.isSymbolicLink) {
+      stats.skippedSymlinks += 1;
+      continue;
+    }
+
+    const localPath = resolveSafeLocalPath(localDir, item.name);
     const remotePath = joinRemote(remoteDir, item.name);
-    const localPath = path.join(localDir, item.name);
+
     if (item.isDirectory) {
-      await pullDirRecursive(client, remotePath, localPath, { dedupeThumbnails, keepSet, stats });
+      await pullDirRecursive(client, remotePath, localPath, { dedupeThumbnails, keepSet, uploadsBase, stats });
     } else {
-      if (dedupeThumbnails && isWpGeneratedThumbnail(item.name)) {
-        const relKey = remotePath.replace(/^.*\/wp-content\/uploads\//i, '');
+      if (dedupeThumbnails && isWpGeneratedThumbnail(item.name, siblingFiles)) {
+        const normalizedRemote = remotePath.replace(/\\/g, '/');
+        const relKey = uploadsBase && normalizedRemote.startsWith(uploadsBase)
+          ? normalizedRemote.slice(uploadsBase.length).replace(/^\/+/, '')
+          : normalizedRemote.replace(/^.*\/wp-content\/uploads\//i, '');
         if (!keepSet || !keepSet.has(relKey)) {
           stats.skippedThumbnails += 1;
           continue;
@@ -365,16 +513,17 @@ async function pullDirRecursive(client, remoteDir, localDir, { dedupeThumbnails 
 
 function parseArgs(argv) {
   const command = argv[2];
-  const args = { command, dedupeThumbnails: false };
+  const args = { command, dedupeThumbnails: false, envExplicit: false };
   for (let i = 3; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--env') args.env = argv[++i];
-    else if (a === '--out') args.out = argv[++i];
-    else if (a === '--remote') args.remote = argv[++i];
-    else if (a === '--dest') args.dest = argv[++i];
-    else if (a === '--manifest') args.manifest = argv[++i];
-    else if (a === '--dedupe-thumbnails') args.dedupeThumbnails = true;
-    else if (a === '--help' || a === '-h') args.help = true;
+    if (a === '--env') { args.env = requireFlagValue(argv, i, a); args.envExplicit = true; i += 1; }
+    else if (a === '--out') { args.out = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--remote') { args.remote = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--dest') { args.dest = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--manifest') { args.manifest = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--dedupe-thumbnails') { args.dedupeThumbnails = true; }
+    else if (a === '--help' || a === '-h') { args.help = true; }
+    else { throw new Error(`Unknown flag: ${a}`); }
   }
   return args;
 }
@@ -383,9 +532,9 @@ async function main() {
   const args = parseArgs(process.argv);
   if (!args.command || args.help || args.command === '--help') {
     console.log([
-      'WPReplica Read-Only FTP / FTPS / SFTP Inspector',
+      'WPReplica Strictly Read-Only FTP / FTPS / SFTP Inspector (wpreplica-ftp)',
       '',
-      'Commands (ALL strictly read-only):',
+      'Commands (ALL strictly read-only — zero write/delete methods exist):',
       '  test       --env .wpreplica/.env.local',
       '  triage     --env .wpreplica/.env.local --out .wpreplica/manifests/triage-summary.json',
       '  read-file  --env .wpreplica/.env.local --remote wp-config.php --out .wpreplica/tmp/wp-config.php',
@@ -395,7 +544,7 @@ async function main() {
     process.exit(0);
   }
 
-  const env = loadEnvFile(args.env || '.wpreplica/.env.local');
+  const env = loadEnvFile(args.env || '.wpreplica/.env.local', { required: args.envExplicit });
   const root = env.WP_REMOTE_ROOT || '/';
   const client = await createReadOnlyRemoteClient(env);
 
@@ -411,20 +560,25 @@ async function main() {
       result = { downloaded: args.remote, out: args.out };
     } else if (args.command === 'pull-dir') {
       if (!args.remote || !args.dest) throw new Error('pull-dir requires --remote and --dest');
-      const stats = { downloaded: 0, resumedExisting: 0, skippedThumbnails: 0, bytes: 0 };
+      const stats = { downloaded: 0, resumedExisting: 0, skippedThumbnails: 0, skippedSymlinks: 0, bytes: 0 };
       await pullDirRecursive(client, joinRemote(root, args.remote), args.dest, { stats });
       result = { remote: args.remote, dest: args.dest, stats };
     } else if (args.command === 'sync-media') {
       if (!args.dest) throw new Error('sync-media requires --dest');
       let keepSet = null;
-      if (args.manifest && fs.existsSync(args.manifest)) {
+      if (args.manifest) {
+        if (!fs.existsSync(args.manifest)) {
+          throw new Error(`Media manifest not found: ${args.manifest}`);
+        }
         const m = JSON.parse(fs.readFileSync(args.manifest, 'utf8'));
-        keepSet = new Set((m.referencedThumbnails || []).map(String));
+        keepSet = new Set((m.referencedThumbnails || []).map((p) => String(p).replace(/\\/g, '/').replace(/^\/+/, '')));
       }
-      const stats = { downloaded: 0, resumedExisting: 0, skippedThumbnails: 0, bytes: 0 };
-      await pullDirRecursive(client, joinRemote(root, 'wp-content/uploads'), args.dest, {
+      const uploadsRemote = joinRemote(root, 'wp-content/uploads');
+      const stats = { downloaded: 0, resumedExisting: 0, skippedThumbnails: 0, skippedSymlinks: 0, bytes: 0 };
+      await pullDirRecursive(client, uploadsRemote, args.dest, {
         dedupeThumbnails: args.dedupeThumbnails,
         keepSet,
+        uploadsBase: uploadsRemote,
         stats
       });
       result = { dest: args.dest, dedupeThumbnails: args.dedupeThumbnails, stats };
@@ -441,11 +595,15 @@ async function main() {
       process.stdout.write(json);
     }
   } finally {
-    await client.close();
+    try {
+      await client.close();
+    } catch {
+      /* do not mask primary error */
+    }
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
+if (isMainEntrypoint(import.meta.url)) {
   main().catch((err) => {
     console.error(`Error: ${err.message}`);
     process.exit(1);

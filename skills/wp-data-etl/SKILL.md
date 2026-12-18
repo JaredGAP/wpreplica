@@ -15,17 +15,19 @@ Use this skill to turn legacy WordPress tables (`wp_posts`, `wp_postmeta`, `wp_u
 
 Never read a raw `.sql` file directly into context. Run:
 ```bash
-node scripts/wp-sql-extractor.mjs \
+wpreplica-sql \
   --input .wpreplica/dumps/source.sql \
   --prefix wp_ \
   --out .wpreplica/manifests
 ```
-This parses SQL `INSERT` batches, deserializes PHP values (`a:...`, `s:...`, `O:...`) via `scripts/lib/php-unserialize.mjs`, scrubs credentials via `scripts/lib/secret-scrubber.mjs`, and writes normalized JSON files:
-- `pages.json`, `posts.json`, `cpts.json`, `taxonomies.json`, `menus.json`
-- `media-manifest.json` (attachment IDs, file paths, MIME types, alt texts, captions)
-- `users.json` (roles, metadata, sanitized password hash algorithm markers)
-- `forms.json`, `smtp.json`, `woocommerce.json`, `seo.json`, `redirects.json`
-- `extraction-stats.json` (exact source counts used by Judge Gate #1)
+*(Pass `--include-password-hashes` ONLY when the user approved Seamless Dual-Hash Password Upgrade in Phase 2, keeping `.wpreplica/manifests/users.json` strictly gitignored.)*
+
+This parses SQL `INSERT` / `INSERT IGNORE` / `REPLACE` batches and `CREATE TABLE` definitions, deserializes PHP values (`a:...`, `s:...`, `O:...`, `E:...`) via `scripts/lib/php-unserialize.mjs`, scrubs credentials via `scripts/lib/secret-scrubber.mjs`, and writes normalized JSON files:
+- `pages.json`, `posts.json`, `cpts.json`, `taxonomies.json`, `menus.json`, `comments.json`
+- `media-manifest.json` (attachment IDs, file paths, MIME types, alt texts, captions, AND `referencedThumbnails`)
+- `users.json` (roles, billing/shipping metadata, `passwordAlgo` markers)
+- `forms.json`, `smtp.json`, `woocommerce.json`, `seo.json`, `redirects.json`, `routes.json`, `site-options.json`
+- `extraction-stats.json` (exact source published/total counts used by Judge Gate #1)
 
 ## Phase 4 — Clean Target Schema Design Rules
 

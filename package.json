@@ -1,23 +1,49 @@
 {
   "name": "wpreplica",
-  "version": "1.0.0",
-  "description": "Autonomous multi-agent WordPress-to-Code cloning suite with read-only FTP/DB forensics, WooCommerce + Admin Panel generation, animation extraction, and an adversarial browser QA judge.",
+  "version": "1.1.0",
+  "description": "Universal multi-agent WordPress-to-Code cloning suite (Claude Code, Cursor, Codex, Gemini CLI, Windsurf, Copilot, Antigravity & standalone CLI) with read-only FTP/DB forensics, WooCommerce + Admin Panel generation, animation extraction, and an adversarial browser QA judge.",
   "type": "module",
   "license": "MIT",
+  "author": "JaredGAP <https://github.com/JaredGAP>",
+  "homepage": "https://github.com/JaredGAP/wpreplica",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JaredGAP/wpreplica.git"
+  },
+  "bugs": {
+    "url": "https://github.com/JaredGAP/wpreplica/issues"
+  },
   "engines": {
     "node": ">=20.0.0"
   },
+  "files": [
+    "AGENTS.md",
+    "plugin.json",
+    ".claude-plugin/",
+    "gemini-extension.json",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "assets/",
+    "rules/",
+    "agents/",
+    "skills/",
+    "scripts/"
+  ],
   "bin": {
     "wpreplica-ftp": "./scripts/ftp-inspector.mjs",
     "wpreplica-wpconfig": "./scripts/wp-config-parser.mjs",
     "wpreplica-sql": "./scripts/wp-sql-extractor.mjs",
     "wpreplica-motion": "./scripts/motion-token-extractor.mjs",
     "wpreplica-judge": "./scripts/judge-parity.mjs",
+    "wpreplica-state": "./scripts/state-cli.mjs",
     "wpreplica-install": "./scripts/install-plugin.mjs"
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "install:antigravity": "node scripts/install-plugin.mjs",
+    "install:agent": "node scripts/install-plugin.mjs",
+    "install:antigravity": "node scripts/install-plugin.mjs --target antigravity --global",
     "verify:manifest": "node --test tests/plugin-manifest.test.mjs"
   },
   "keywords": [
@@ -26,8 +52,15 @@
     "migration",
     "cloning",
     "ai-agents",
-    "antigravity-plugin",
     "agent-skills",
+    "agents-md",
+    "claude-code",
+    "cursor",
+    "codex",
+    "gemini-cli",
+    "windsurf",
+    "github-copilot",
+    "antigravity-plugin",
     "playwright",
     "visual-regression",
     "nextjs",

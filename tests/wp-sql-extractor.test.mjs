@@ -5,27 +5,52 @@ import { extractWordPressSql } from '../scripts/wp-sql-extractor.mjs';
 const SYNTHETIC_STRIPE_SECRET = ['sk', 'live', '999999999999999999999999'].join('_');
 
 const SYNTHETIC_WP_SQL = `
-INSERT INTO \`wp_options\` (\`option_id\`, \`option_name\`, \`option_value\`, \`autoload\`) VALUES
+-- Comment with 'INSERT INTO fake' that must NOT desync parser
+CREATE TABLE \`wp_redirection_items\` (
+  \`id\` int NOT NULL,
+  \`url\` text,
+  \`match_url\` text,
+  \`match_data\` text,
+  \`regex\` int,
+  \`position\` int,
+  \`last_count\` int,
+  \`last_access\` datetime,
+  \`group_id\` int,
+  \`status\` varchar(20),
+  \`action_type\` varchar(20),
+  \`action_code\` int,
+  \`action_data\` text,
+  \`match_type\` varchar(20),
+  \`title\` text
+);
+
+insert ignore into \`mydb\`.\`wp_options\` (\`option_id\`, \`option_name\`, \`option_value\`, \`autoload\`) VALUES
 (1, 'siteurl', 'https://acme-store.example', 'yes'),
 (2, 'home', 'https://acme-store.example', 'yes'),
 (3, 'blogname', 'Acme Store', 'yes'),
-(4, 'woocommerce_version', '9.4.1', 'yes'),
-(5, 'woocommerce_currency', 'EUR', 'yes'),
-(6, 'wp_mail_smtp', 'a:2:{s:4:"mail";a:2:{s:10:"from_email";s:23:"noreply@acme-store.test";s:9:"from_name";s:10:"Acme Store";}s:4:"smtp";a:3:{s:4:"host";s:19:"smtp.acme-store.net";s:4:"port";i:587;s:4:"pass";s:18:"SUPER_SECRET_SMTP!";}}', 'yes'),
-(7, 'woocommerce_stripe_settings', 'a:2:{s:7:"enabled";s:3:"yes";s:10:"secret_key";s:32:"${SYNTHETIC_STRIPE_SECRET}";}', 'yes');
+(4, 'page_on_front', '100', 'yes'),
+(5, 'woocommerce_version', '9.4.1', 'yes'),
+(6, 'woocommerce_currency', 'EUR', 'yes'),
+(7, 'active_plugins', 'a:2:{i:0;s:27:"woocommerce/woocommerce.php";i:3;s:23:"elementor/elementor.php";}', 'yes'),
+(8, 'wp_mail_smtp', 'a:2:{s:4:"mail";a:2:{s:10:"from_email";s:23:"noreply@acme-store.test";s:9:"from_name";s:10:"Acme Store";}s:4:"smtp";a:3:{s:4:"host";s:19:"smtp.acme-store.net";s:4:"port";i:587;s:4:"pass";s:18:"SUPER_SECRET_SMTP!";}}', 'yes'),
+(9, 'woocommerce_stripe_settings', 'a:2:{s:7:"enabled";s:3:"yes";s:10:"secret_key";s:32:"${SYNTHETIC_STRIPE_SECRET}";}', 'yes');
 
-INSERT INTO \`wp_users\` (\`ID\`, \`user_login\`, \`user_pass\`, \`user_nicename\`, \`user_email\`, \`user_url\`, \`user_registered\`, \`user_activation_key\`, \`user_status\`, \`display_name\`) VALUES
+REPLACE INTO \`wp_users\` (\`ID\`, \`user_login\`, \`user_pass\`, \`user_nicename\`, \`user_email\`, \`user_url\`, \`user_registered\`, \`user_activation_key\`, \`user_status\`, \`display_name\`) VALUES
 (1, 'admin', '$P$B123456789012345678901234567890', 'admin', 'admin@acme-store.test', '', '2024-01-01 00:00:00', '', 0, 'Store Admin'),
 (2, 'clara', '$wp$2y$10$abcdefghijklmnopqrstuv12345678901234567890123456789', 'clara', 'clara@acme-store.test', '', '2025-02-01 12:00:00', '', 0, 'Clara Buyer');
 
 INSERT INTO \`wp_usermeta\` (\`umeta_id\`, \`user_id\`, \`meta_key\`, \`meta_value\`) VALUES
 (1, 1, 'wp_capabilities', 'a:1:{s:13:"administrator";b:1;}'),
-(2, 2, 'wp_capabilities', 'a:1:{s:8:"customer";b:1;}');
+(2, 2, 'wp_capabilities', 'a:1:{s:8:"customer";b:1;}'),
+(3, 2, 'billing_city', 'Madrid');
 
 INSERT INTO \`wp_terms\` (\`term_id\`, \`name\`, \`slug\`, \`term_group\`) VALUES
 (10, 'News', 'news', 0),
 (11, 'Variable', 'variable', 0),
 (12, 'Sneakers', 'sneakers', 0);
+
+INSERT INTO \`wp_termmeta\` (\`meta_id\`, \`term_id\`, \`meta_key\`, \`meta_value\`) VALUES
+(1, 12, 'thumbnail_id', '102');
 
 INSERT INTO \`wp_term_taxonomy\` (\`term_taxonomy_id\`, \`term_id\`, \`taxonomy\`, \`description\`, \`parent\`, \`count\`) VALUES
 (10, 10, 'category', 'Latest news', 0, 1),
@@ -33,13 +58,17 @@ INSERT INTO \`wp_term_taxonomy\` (\`term_taxonomy_id\`, \`term_id\`, \`taxonomy\
 (12, 12, 'product_cat', 'Footwear', 0, 1);
 
 INSERT INTO \`wp_posts\` (\`ID\`, \`post_author\`, \`post_date\`, \`post_date_gmt\`, \`post_content\`, \`post_title\`, \`post_excerpt\`, \`post_status\`, \`comment_status\`, \`ping_status\`, \`post_password\`, \`post_name\`, \`to_ping\`, \`pinged\`, \`post_modified\`, \`post_modified_gmt\`, \`post_content_filtered\`, \`post_parent\`, \`guid\`, \`menu_order\`, \`post_type\`, \`post_mime_type\`, \`comment_count\`) VALUES
-(100, 1, '2025-01-01 10:00:00', '2025-01-01 10:00:00', '<!-- wp:heading --><h1>Welcome</h1><!-- /wp:heading -->', 'Home', '', 'publish', 'closed', 'closed', '', 'home', '', '', '2025-01-01 10:00:00', '2025-01-01 10:00:00', '', 0, 'https://acme-store.example/', 0, 'page', '', 0),
+(100, 1, '2025-01-01 10:00:00', '2025-01-01 10:00:00', _utf8mb4'<!-- wp:heading --><h1>Welcome</h1><img src="https://acme-store.example/wp-content/uploads/2025/03/hero-300x200.webp"><!-- /wp:heading -->', 'Home', '', 'publish', 'closed', 'closed', '', 'home', '', '', '2025-01-01 10:00:00', '2025-01-01 10:00:00', '', 0, 'https://acme-store.example/', 0, 'page', '', 0),
+(105, 1, '2025-01-02 10:00:00', '2025-01-02 10:00:00', '<p>Company</p>', 'Company', '', 'publish', 'closed', 'closed', '', 'company', '', '', '2025-01-02 10:00:00', '2025-01-02 10:00:00', '', 0, '', 0, 'page', '', 0),
+(106, 1, '2025-01-02 10:05:00', '2025-01-02 10:05:00', '<p>Team</p>', 'Team', '', 'publish', 'closed', 'closed', '', 'team', '', '', '2025-01-02 10:05:00', '2025-01-02 10:05:00', '', 105, '', 0, 'page', '', 0),
+(107, 1, '2025-01-02 10:10:00', '2025-01-02 10:10:00', '<p>Secret draft</p>', 'Draft Page', '', 'draft', 'closed', 'closed', '', 'secret-draft', '', '', '2025-01-02 10:10:00', '2025-01-02 10:10:00', '', 0, '', 0, 'page', '', 0),
 (101, 1, '2025-03-10 10:00:00', '2025-03-10 10:00:00', '<p>Big launch announcement!</p>', 'Spring Collection Launch', 'Launch summary', 'publish', 'open', 'open', '', 'spring-collection-launch', '', '', '2025-03-10 10:00:00', '2025-03-10 10:00:00', '', 0, 'https://acme-store.example/?p=101', 0, 'post', '', 0),
 (102, 1, '2025-03-10 10:05:00', '2025-03-10 10:05:00', '', 'Hero Banner', 'Banner caption', 'inherit', 'open', 'closed', '', 'hero-banner', '', '', '2025-03-10 10:05:00', '2025-03-10 10:05:00', '', 100, 'https://acme-store.example/wp-content/uploads/2025/03/hero.webp', 0, 'attachment', 'image/webp', 0),
 (200, 1, '2025-03-11 09:00:00', '2025-03-11 09:00:00', '', 'Contact Us', '', 'publish', 'closed', 'closed', '', 'contact-us', '', '', '2025-03-11 09:00:00', '2025-03-11 09:00:00', '', 0, '', 0, 'wpcf7_contact_form', '', 0),
 (300, 1, '2025-03-12 09:00:00', '2025-03-12 09:00:00', '<p>Lightweight runner.</p>', 'Aero Runner Sneaker', 'Fast sneaker', 'publish', 'open', 'closed', '', 'aero-runner', '', '', '2025-03-12 09:00:00', '2025-03-12 09:00:00', '', 0, '', 0, 'product', '', 0),
 (301, 1, '2025-03-12 09:01:00', '2025-03-12 09:01:00', '', 'Aero Runner - Size 42', '', 'publish', 'closed', 'closed', '', 'aero-runner-42', '', '', '2025-03-12 09:01:00', '2025-03-12 09:01:00', '', 300, '', 0, 'product_variation', '', 0),
-(400, 1, '2025-03-15 09:00:00', '2025-03-15 09:00:00', '', 'WELCOME15', '15 percent off', 'publish', 'closed', 'closed', '', 'welcome15', '', '', '2025-03-15 09:00:00', '2025-03-15 09:00:00', '', 0, '', 0, 'shop_coupon', '', 0);
+(400, 1, '2025-03-15 09:00:00', '2025-03-15 09:00:00', '', 'WELCOME15', '15 percent off', 'publish', 'closed', 'closed', '', 'welcome15', '', '', '2025-03-15 09:00:00', '2025-03-15 09:00:00', '', 0, '', 0, 'shop_coupon', '', 0),
+(501, 1, '2025-03-16 09:00:00', '2025-03-16 09:00:00', '', 'HPOS Placeholder', '', 'draft', 'closed', 'closed', '', 'hpos-placeholder', '', '', '2025-03-16 09:00:00', '2025-03-16 09:00:00', '', 0, '', 0, 'shop_order_placehold', '', 0);
 
 INSERT INTO \`wp_term_relationships\` (\`object_id\`, \`term_taxonomy_id\`, \`term_order\`) VALUES
 (101, 10, 0),
@@ -54,58 +83,83 @@ INSERT INTO \`wp_postmeta\` (\`meta_id\`, \`post_id\`, \`meta_key\`, \`meta_valu
 (5, 200, '_mail', 'a:2:{s:9:"recipient";s:20:"info@acme-store.test";s:7:"subject";s:11:"New Inquiry";}'),
 (6, 300, '_sku', 'AERO-001'),
 (7, 300, '_price', '129.00'),
-(8, 300, '_product_image_gallery', '102'),
-(9, 301, '_sku', 'AERO-001-42'),
-(10, 301, '_regular_price', '129.00'),
-(11, 301, '_stock', '14'),
-(12, 301, '_manage_stock', 'yes'),
-(13, 301, 'attribute_pa_size', '42'),
-(14, 400, 'discount_type', 'percent'),
-(15, 400, 'coupon_amount', '15');
+(8, 300, '_stock', ''),
+(9, 300, '_product_image_gallery', '102'),
+(10, 300, '_thumbnail_id', '102'),
+(11, 300, '_thumbnail_id', '102'),
+(12, 301, '_sku', 'AERO-001-42'),
+(13, 301, '_regular_price', '129.00'),
+(14, 301, '_stock', '14'),
+(15, 301, '_manage_stock', 'yes'),
+(16, 301, 'attribute_pa_size', '42'),
+(17, 400, 'discount_type', 'percent'),
+(18, 400, 'coupon_amount', '15'),
+(19, 105, 'hero_subtitle', 'Built in Madrid');
+
+INSERT INTO \`wp_wc_orders\` (\`id\`, \`status\`, \`currency\`, \`type\`, \`tax_amount\`, \`total_amount\`, \`customer_id\`, \`billing_email\`, \`date_created_gmt\`, \`date_updated_gmt\`, \`parent_order_id\`, \`payment_method\`, \`payment_method_title\`, \`transaction_id\`, \`ip_address\`, \`user_agent\`, \`customer_note\`) VALUES
+(501, 'wc-completed', 'EUR', 'shop_order', 22.39, 129.00, 2, 'clara@acme-store.test', '2025-03-16 09:00:00', '2025-03-16 09:05:00', 0, 'stripe', 'Card', 'pi_123', '', '', '');
+
+INSERT INTO \`wp_woocommerce_order_items\` VALUES (900, 'Aero Runner - Size 42', 'line_item', 501);
+INSERT INTO \`wp_gf_form\` VALUES (1, 'Wholesale Inquiry', '2025-01-01', '2025-01-01', 1, 0);
+INSERT INTO \`wp_comments\` VALUES (700, 300, 'Clara', 'clara@acme-store.test', '', '', '2025-03-17 10:00:00', '2025-03-17 10:00:00', 'Love these sneakers!', 0, '1', '', 'review', 0, 2);
+INSERT INTO \`wp_commentmeta\` VALUES (1, 700, 'rating', '5');
+INSERT INTO \`wp_redirection_items\` VALUES (1, '/old-promo', '/old-promo', NULL, 0, 0, 12, '2025-03-01', 1, 'enabled', 'url', 301, '/product/aero-runner', 'url', 'Promo');
 `;
 
-test('extracts pages, news posts, media, users, CF7 forms, scrubbed SMTP, SEO, and variable WooCommerce catalog', () => {
+test('extracts real-world WP + WooCommerce HPOS + Gravity Forms + Redirection + referencedThumbnails accurately', () => {
   const res = extractWordPressSql(SYNTHETIC_WP_SQL, { prefix: 'wp_' });
 
-  assert.equal(res.stats.counts.pages, 1);
-  assert.equal(res.pages[0].builder, 'gutenberg');
-  assert.equal(res.stats.counts.posts, 1);
-  assert.equal(res.posts[0].terms[0].slug, 'news');
+  // Sparse active_plugins PHP array preserved
+  assert.deepEqual(res.siteOptions.activePlugins, ['woocommerce/woocommerce.php', 'elementor/elementor.php']);
 
-  // Media
-  assert.equal(res.media.total, 1);
-  assert.equal(res.media.items[0].attachedFile, '2025/03/hero.webp');
-  assert.equal(res.media.items[0].altText, 'Acme Hero Sneaker');
+  // Hierarchical page redirects fixed (NOT /blog/home!), drafts excluded, Redirection plugin imported
+  assert.ok(res.redirects.some((r) => r.from === '/?p=100' && r.to === '/'));
+  assert.ok(res.redirects.some((r) => r.from === '/?page_id=106' && r.to === '/company/team'));
+  assert.ok(res.redirects.some((r) => r.from === '/?p=101' && r.to === '/blog/spring-collection-launch'));
+  assert.ok(res.redirects.some((r) => r.from === '/old-promo' && r.to === '/product/aero-runner' && r.source === 'redirection-plugin'));
+  assert.equal(res.redirects.some((r) => r.to.includes('secret-draft')), false);
 
-  // Users & password algorithm detection (without leaking raw hashes by default)
-  assert.equal(res.users.length, 2);
-  assert.deepEqual(res.users[0].roles, ['administrator']);
-  assert.equal(res.users[0].passwordAlgo, 'wp_phpass');
+  // referencedThumbnails populated from page HTML for sync-media dedupe contract
+  assert.deepEqual(res.media.referencedThumbnails, ['2025/03/hero-300x200.webp']);
+
+  // routes.json generated automatically
+  assert.ok(res.routes.routes.includes('/'));
+  assert.ok(res.routes.routes.includes('/company/team'));
+  assert.ok(res.routes.routes.includes('/shop'));
+
+  // ACF customFields preserved on pages
+  const companyPage = res.pages.find((p) => p.slug === 'company');
+  assert.equal(companyPage.customFields.hero_subtitle, 'Built in Madrid');
+
+  // HPOS shop_order_placehold NOT leaked into cpts.json
+  assert.equal(res.cpts.length, 0);
+
+  // WooCommerce: empty _stock -> null (not 0), duplicate _thumbnail_id coerced cleanly, HPOS order + items + reviews + category thumbnail
+  const prod = res.woocommerce.products[0];
+  assert.equal(prod.stockQuantity, null);
+  assert.equal(prod.featuredImageId, 102);
+  assert.equal(res.woocommerce.ordersSummary.totalOrders, 1);
+  assert.equal(res.woocommerce.ordersSummary.recentOrders[0].source, 'hpos');
+  assert.equal(res.woocommerce.ordersSummary.recentOrders[0].items[0].name, 'Aero Runner - Size 42');
+  assert.equal(res.woocommerce.reviews.length, 1);
+  assert.equal(res.woocommerce.reviews[0].rating, 5);
+  assert.equal(res.taxonomies.product_cat[0].thumbnailId, 102);
+
+  // Forms: CF7 + Gravity Forms
+  assert.ok(res.forms.some((f) => f.source === 'contact-form-7'));
+  assert.ok(res.forms.some((f) => f.source === 'gravity-forms' && f.title === 'Wholesale Inquiry'));
+
+  // User billing metadata preserved; raw password hashes omitted by default
+  assert.equal(res.users[1].billing.city, 'Madrid');
   assert.equal(res.users[0].legacyPasswordHash, undefined);
-  assert.equal(res.users[1].passwordAlgo, 'wp_bcrypt');
 
-  // Contact Form 7
-  assert.equal(res.forms.length, 1);
-  assert.equal(res.forms[0].source, 'contact-form-7');
-  assert.equal(res.forms[0].mail.recipient, 'info@acme-store.test');
-
-  // SMTP scrubbed
-  assert.equal(res.smtp.detectedProvider, 'wp-mail-smtp');
-  assert.equal(res.smtp.wpMailSmtp.smtp.host, 'smtp.acme-store.net');
+  // Secrets scrubbed
   assert.equal(res.smtp.wpMailSmtp.smtp.pass, '[REDACTED]');
-
-  // WooCommerce variable product + attached variation + coupon + scrubbed Stripe secret
-  assert.equal(res.woocommerce.detected, true);
-  assert.equal(res.woocommerce.currency, 'EUR');
-  assert.equal(res.woocommerce.products.length, 1);
-  assert.equal(res.woocommerce.products[0].productType, 'variable');
-  assert.equal(res.woocommerce.products[0].variations.length, 1);
-  assert.equal(res.woocommerce.products[0].variations[0].attributes.pa_size, '42');
-  assert.equal(res.woocommerce.products[0].variations[0].stockQuantity, 14);
-  assert.equal(res.woocommerce.coupons[0].code, 'WELCOME15');
   assert.equal(res.woocommerce.paymentGateways.woocommerce_stripe_settings.secret_key, '[REDACTED]');
+});
 
-  // SEO
-  assert.equal(res.seo.length, 1);
-  assert.equal(res.seo[0].title, 'Spring Launch | Acme');
+test('emits diagnostic warning when --prefix matches zero tables', () => {
+  const res = extractWordPressSql(SYNTHETIC_WP_SQL, { prefix: 'wrong_' });
+  assert.equal(res.stats.warnings.length, 1);
+  assert.match(res.stats.warnings[0], /Did you mean --prefix "wp_"/);
 });

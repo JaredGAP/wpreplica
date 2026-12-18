@@ -1,6 +1,6 @@
 # Phase 2 Interactive Stack Interview Matrix
 
-During Phase 2, present the Phase 1 `triage-summary.json` findings first, then ask ONLY the questions relevant to the discovered site using structured `ask_question` calls (group 2–4 questions per call so the user is not overwhelmed).
+During Phase 2, present the Phase 1 `triage-summary.json` and `wp-config-sanitized.json` findings first, then ask ONLY the questions relevant to the discovered site using your harness's structured question prompt or concise numbered choices in chat (group 2–4 questions per round so the user is not overwhelmed).
 
 ## Round 1 — Core Architecture (Always Ask)
 
@@ -9,6 +9,7 @@ During Phase 2, present the Phase 1 `triage-summary.json` findings first, then a
    - `Astro + React/Svelte Islands + TypeScript + Tailwind CSS`
    - `Nuxt 3 (Vue 3, TypeScript, Tailwind CSS)`
    - `SvelteKit (TypeScript, Tailwind CSS)`
+   - `Remix / React Router v7 (React, TypeScript, Tailwind CSS)`
    - `React + Vite SPA with Node.js (Fastify/Express) API`
    - `Laravel + Blade/Inertia (PHP)`
 2. **Database Engine & ORM**:

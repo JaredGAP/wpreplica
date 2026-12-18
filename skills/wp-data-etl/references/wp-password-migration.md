@@ -24,7 +24,7 @@ password_algo      TEXT NOT NULL, -- 'argon2id' | 'bcrypt' | 'wp_phpass' | 'wp_b
 2. Branch on `user.password_algo`:
    - `'argon2id'` / `'bcrypt'`: verify directly with modern verifier (`argon2.verify` / `bcryptjs.compare`).
    - `'wp_phpass'`: verify with constant-time portable `phpass` verifier (`MD5(salt + password)` iterated `1 << countLog2` times).
-   - `'wp_bcrypt'`: compute `Buffer.from(crypto.createHmac('sha384', 'wp-sha384').update(password).digest('base64'))` and verify against `hash.replace(/^\$wp/, '')`.
+   - `'wp_bcrypt'`: compute `const prehash = crypto.createHmac('sha384', 'wp-sha384').update(password).digest('base64')` and verify that base64 string against `hash.replace(/^\$wp/, '')` via standard bcrypt compare.
    - `'reset_required'`: reject login and prompt user to click "Send password reset link".
 3. **Automatic Transparent Upgrade**: Immediately upon a valid legacy match (`wp_phpass` or `wp_bcrypt`), compute a fresh `argon2id` hash of the verified password, update `password_hash` and `password_algo = 'argon2id'` atomically, and issue the session token.
 

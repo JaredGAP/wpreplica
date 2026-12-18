@@ -14,9 +14,9 @@ Use this skill during **Phase 0 (Intake)**, **Phase 1 (Lightweight Triage)**, an
 
 ## Golden Rules
 
-1. **NEVER modify the source server.** Always execute remote operations exclusively through `scripts/ftp-inspector.mjs`.
+1. **NEVER modify the source server.** Always execute remote operations exclusively through `wpreplica-ftp` (`scripts/ftp-inspector.mjs`).
 2. **NEVER download `wp-content/uploads/` during Phase 1 Triage.** Only collect counts and size estimates until the user approves `MIGRATION_PLAN.md` in Phase 2.
-3. **NEVER print raw credentials or `wp-config.php` secrets.** Always pass `wp-config.php` through `scripts/wp-config-parser.mjs`.
+3. **NEVER print raw credentials or `wp-config.php` secrets.** Always pass `wp-config.php` through `wpreplica-wpconfig --sync-db-env .wpreplica/.env.local` and delete the raw temp copy immediately.
 
 ## Step-by-Step Procedure
 
@@ -31,48 +31,49 @@ WP_USER=readonly_user
 WP_PASS=***
 WP_REMOTE_ROOT=/public_html
 ```
-Supported protocols: `ftp`, `ftps` (explicit TLS), `sftp` (SSH password or `WP_PRIVATE_KEY_PATH`).
+Allowed protocols (strict allowlist; typos throw instead of downgrading to plaintext FTP): `sftp`, `ftps` (explicit TLS), `ftps-implicit` (port 990), `ftp`.
 
 ### 2. Connectivity Verification (Phase 0)
 ```bash
-node scripts/ftp-inspector.mjs test --env .wpreplica/.env.local
+wpreplica-ftp test --env .wpreplica/.env.local
 ```
-Verify the output confirms `wp-config.php`, `wp-content/`, and `wp-includes/version.php` exist. If the root directory differs (e.g., `/httpdocs`, `/www`, `/var/www/html`), update `WP_REMOTE_ROOT` and re-test.
+Verify the output confirms `wp-config.php`, `wp-content/`, `wp-includes/`, and `wp-includes/version.php` exist. If the root directory differs (e.g., `/httpdocs`, `public_html`, `/var/www/html`), update `WP_REMOTE_ROOT` and re-test.
 
 ### 3. Lightweight Triage (Phase 1)
 ```bash
-node scripts/ftp-inspector.mjs triage \
+wpreplica-ftp triage \
   --env .wpreplica/.env.local \
   --out .wpreplica/manifests/triage-summary.json
 ```
-Then parse `wp-config.php` safely:
+Then parse `wp-config.php` safely and sync raw DB settings directly to `.wpreplica/.env.local` without printing secrets:
 ```bash
-node scripts/ftp-inspector.mjs read-file \
+wpreplica-ftp read-file \
   --env .wpreplica/.env.local \
   --remote wp-config.php \
   --out .wpreplica/tmp/wp-config.php
 
-node scripts/wp-config-parser.mjs \
+wpreplica-wpconfig \
   --input .wpreplica/tmp/wp-config.php \
-  --out .wpreplica/manifests/wp-config-sanitized.json
+  --out .wpreplica/manifests/wp-config-sanitized.json \
+  --sync-db-env .wpreplica/.env.local
 ```
-Remove `.wpreplica/tmp/wp-config.php` immediately after extracting the sanitized manifest (keeping any needed DB host/user/name/pass strictly in `.wpreplica/.env.local`).
+Remove `.wpreplica/tmp/wp-config.php` immediately after parsing.
 
 ### 4. Page Builder & Database Access Assessment
 - Consult [Page Builders Map](./references/page-builders-map.md) to identify how the site stores page layouts and animations.
-- Consult [Shared Hosting DB Guide](./references/shared-hosting-db-guide.md) whenever `DB_HOST` is `localhost` or port `3306` is firewalled externally.
+- Consult [Shared Hosting DB Guide](./references/shared-hosting-db-guide.md) whenever `wp-config-sanitized.json` reports `database.isLocalhostOnly === true` or port `3306` is firewalled externally.
 
 ### 5. Selective Theme Pull & Deduplicated Media Sync (Phase 3 Only)
-After Phase 2 approval:
+After Phase 2 approval and Phase 3 SQL extraction (which provides `stylesheet` / `template` in `site-options.json` and `referencedThumbnails` in `media-manifest.json`):
 ```bash
 # Pull only active theme (and parent theme if child theme is used)
-node scripts/ftp-inspector.mjs pull-dir \
+wpreplica-ftp pull-dir \
   --env .wpreplica/.env.local \
-  --remote wp-content/themes/<active-theme> \
-  --dest .wpreplica/source/theme/<active-theme>
+  --remote wp-content/themes/<stylesheet> \
+  --dest .wpreplica/source/theme/<stylesheet>
 
-# Resumable, deduplicated media download
-node scripts/ftp-inspector.mjs sync-media \
+# Resumable, sibling-aware deduplicated media download
+wpreplica-ftp sync-media \
   --env .wpreplica/.env.local \
   --manifest .wpreplica/manifests/media-manifest.json \
   --dest .wpreplica/source/uploads \

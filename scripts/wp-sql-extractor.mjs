@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 /**
- * Deterministic WordPress & WooCommerce SQL Dump Extractor.
+ * Deterministic WordPress & WooCommerce SQL Dump Extractor (wpreplica-sql).
  *
- * Parses standard MySQL / MariaDB `.sql` or `.sql.gz` dumps into compact,
- * normalized, PHP-unserialized, secret-scrubbed JSON manifests under
- * `.wpreplica/manifests/` so agents never read raw SQL dumps into context.
+ * Parses standard MySQL / MariaDB `.sql` or `.sql.gz` dumps (including
+ * `INSERT`, `INSERT IGNORE`, `REPLACE INTO`, schema-qualified tables,
+ * and dynamic `CREATE TABLE` column lists) into compact, PHP-unserialized,
+ * secret-scrubbed JSON manifests under `.wpreplica/manifests/`.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { pathToFileURL } from 'node:url';
+import { isMainEntrypoint, requireFlagValue } from './lib/cli-utils.mjs';
 import { tryPhpUnserialize } from './lib/php-unserialize.mjs';
 import { scrubSecrets } from './lib/secret-scrubber.mjs';
 
@@ -29,8 +30,16 @@ const DEFAULT_TABLE_COLUMNS = {
   ],
   usermeta: ['umeta_id', 'user_id', 'meta_key', 'meta_value'],
   terms: ['term_id', 'name', 'slug', 'term_group'],
+  termmeta: ['meta_id', 'term_id', 'meta_key', 'meta_value'],
   term_taxonomy: ['term_taxonomy_id', 'term_id', 'taxonomy', 'description', 'parent', 'count'],
   term_relationships: ['object_id', 'term_taxonomy_id', 'term_order'],
+  comments: [
+    'comment_ID', 'comment_post_ID', 'comment_author', 'comment_author_email',
+    'comment_author_url', 'comment_author_IP', 'comment_date', 'comment_date_gmt',
+    'comment_content', 'comment_karma', 'comment_approved', 'comment_agent',
+    'comment_type', 'comment_parent', 'user_id'
+  ],
+  commentmeta: ['meta_id', 'comment_id', 'meta_key', 'meta_value'],
   options: ['option_id', 'option_name', 'option_value', 'autoload'],
   woocommerce_attribute_taxonomies: [
     'attribute_id', 'attribute_name', 'attribute_label', 'attribute_type', 'attribute_orderby', 'attribute_public'
@@ -40,12 +49,165 @@ const DEFAULT_TABLE_COLUMNS = {
   woocommerce_tax_rates: [
     'tax_rate_id', 'tax_rate_country', 'tax_rate_state', 'tax_rate', 'tax_rate_name',
     'tax_rate_priority', 'tax_rate_compound', 'tax_rate_shipping', 'tax_rate_order', 'tax_rate_class'
+  ],
+  woocommerce_order_items: ['order_item_id', 'order_item_name', 'order_item_type', 'order_id'],
+  woocommerce_order_itemmeta: ['meta_id', 'order_item_id', 'meta_key', 'meta_value'],
+  wc_orders: [
+    'id', 'status', 'currency', 'type', 'tax_amount', 'total_amount', 'customer_id',
+    'billing_email', 'date_created_gmt', 'date_updated_gmt', 'parent_order_id',
+    'payment_method', 'payment_method_title', 'transaction_id', 'ip_address',
+    'user_agent', 'customer_note'
+  ],
+  wc_orders_meta: ['id', 'order_id', 'meta_key', 'meta_value'],
+  wc_order_addresses: [
+    'id', 'order_id', 'address_type', 'first_name', 'last_name', 'company',
+    'address_1', 'address_2', 'city', 'state', 'postcode', 'country', 'email', 'phone'
+  ],
+  gf_form: ['id', 'title', 'date_created', 'date_updated', 'is_active', 'is_trash'],
+  gf_form_meta: ['form_id', 'display_meta', 'entries_grid_meta', 'confirmations', 'notifications'],
+  fluentform_forms: ['id', 'title', 'status', 'appearance_settings', 'form_fields', 'has_payment', 'type', 'conditions', 'created_by', 'created_at', 'updated_at'],
+  nf3_forms: ['id', 'title', 'key', 'created_at', 'updated_at'],
+  frm_forms: ['id', 'form_key', 'name', 'description', 'parent_form_id', 'logged_in', 'editable', 'is_template', 'default_template', 'status', 'options', 'created_at'],
+  redirection_items: [
+    'id', 'url', 'match_url', 'match_data', 'regex', 'position', 'last_count',
+    'last_access', 'group_id', 'status', 'action_type', 'action_code', 'action_data',
+    'match_type', 'title'
   ]
 };
 
+const INTERNAL_POST_TYPES = new Set([
+  'revision', 'attachment', 'page', 'post', 'nav_menu_item',
+  'wpcf7_contact_form', 'wpforms', 'product', 'product_variation',
+  'shop_coupon', 'shop_order', 'shop_order_placehold', 'shop_order_refund',
+  'acf-field', 'acf-field-group', 'acf-post-type', 'acf-taxonomy',
+  'custom_css', 'customize_changeset', 'wp_global_styles', 'wp_navigation',
+  'wp_template', 'wp_template_part', 'wp_block', 'oembed_cache',
+  'user_request', 'scheduled-action', 'elementor_library', 'e-landing-page',
+  'flamingo_contact', 'flamingo_inbound', 'flamingo_outbound'
+]);
+
+const THUMBNAIL_URL_REGEX = /wp-content\/uploads\/([^\s"'()<>]+?-\d{2,4}x\d{2,4}(?:@2x)?\.(?:jpe?g|png|webp|gif|avif))/gi;
+
+/**
+ * Helper to read a single scalar safely even when WordPress stored duplicate postmeta rows.
+ */
+function firstScalar(value) {
+  if (Array.isArray(value)) return value.length > 0 ? value[0] : null;
+  return value;
+}
+
+function parseOptionalNumber(val) {
+  const s = firstScalar(val);
+  if (s === null || s === undefined || s === '') return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Splits a SQL dump cleanly into top-level statements while respecting quotes
+ * and `--`, `#`, and `/* ... *\/` comments so keywords inside strings/comments
+ * never desynchronize parsing.
+ */
+function* iterateSqlStatements(sqlText) {
+  const len = sqlText.length;
+  let i = 0;
+  let start = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+
+  while (i < len) {
+    const ch = sqlText[i];
+    const next = sqlText[i + 1];
+
+    if (inSingle) {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === "'" && next === "'") { i += 2; continue; }
+      if (ch === "'") inSingle = false;
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '"' && next === '"') { i += 2; continue; }
+      if (ch === '"') inDouble = false;
+      i += 1;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') inBacktick = false;
+      i += 1;
+      continue;
+    }
+
+    // Comments outside quotes
+    if (ch === '/' && next === '*') {
+      const end = sqlText.indexOf('*/', i + 2);
+      i = end === -1 ? len : end + 2;
+      continue;
+    }
+    if ((ch === '-' && next === '-' && (i + 2 >= len || /\s/.test(sqlText[i + 2]))) || ch === '#') {
+      const nl = sqlText.indexOf('\n', i);
+      i = nl === -1 ? len : nl + 1;
+      continue;
+    }
+
+    if (ch === "'") { inSingle = true; i += 1; continue; }
+    if (ch === '"') { inDouble = true; i += 1; continue; }
+    if (ch === '`') { inBacktick = true; i += 1; continue; }
+
+    if (ch === ';') {
+      const stmt = sqlText.slice(start, i + 1).trim();
+      if (stmt.length > 0) yield stmt;
+      i += 1;
+      start = i;
+      continue;
+    }
+
+    i += 1;
+  }
+}
+
+function stripLeadingSqlComments(stmt) {
+  let s = stmt.trim();
+  while (s.length > 0) {
+    if (s.startsWith('/*')) {
+      const end = s.indexOf('*/', 2);
+      if (end === -1) return '';
+      s = s.slice(end + 2).trim();
+    } else if (s.startsWith('--') || s.startsWith('#')) {
+      const nl = s.indexOf('\n');
+      if (nl === -1) return '';
+      s = s.slice(nl + 1).trim();
+    } else {
+      break;
+    }
+  }
+  return s;
+}
+
+function parseCreateTableColumns(stmt) {
+  const clean = stripLeadingSqlComments(stmt);
+  const m = clean.match(/^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`?([A-Za-z0-9_]+)`?\.)?`?([A-Za-z0-9_]+)`?\s*\(/i);
+  if (!m) return null;
+  const table = m[2];
+  const body = clean.slice(m[0].length);
+  const cols = [];
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith(')')) break;
+    if (/^(PRIMARY|UNIQUE|KEY|INDEX|CONSTRAINT|FULLTEXT|SPATIAL|FOREIGN)\b/i.test(line)) continue;
+    const colMatch = line.match(/^`([A-Za-z0-9_]+)`\s+/);
+    if (colMatch) cols.push(colMatch[1]);
+  }
+  return cols.length > 0 ? { table, columns: cols } : null;
+}
+
 /**
  * Character-level SQL VALUES tuple parser supporting single-quoted MySQL strings,
- * backslash escapes, NULL, booleans, and numeric literals.
+ * charset prefixes (`_utf8mb4'...'`, `_binary'...'`), hex literals (`X'...'`),
+ * backslash escapes (`\n`, `\r`, `\t`, `\0`, `\b`, `\Z`, `\'`), NULL, numbers,
+ * scientific floats, and stopping cleanly before `ON DUPLICATE KEY UPDATE`.
  */
 export function parseInsertValues(valuesBlock) {
   const rows = [];
@@ -53,8 +215,14 @@ export function parseInsertValues(valuesBlock) {
   const len = valuesBlock.length;
 
   while (i < len) {
-    while (i < len && valuesBlock[i] !== '(') i += 1;
+    while (i < len && (/\s/.test(valuesBlock[i]) || valuesBlock[i] === ',')) i += 1;
     if (i >= len) break;
+    // Stop before trailing ON DUPLICATE KEY UPDATE
+    if (valuesBlock.slice(i, i + 12).toUpperCase().startsWith('ON DUPLICATE')) break;
+    if (valuesBlock[i] !== '(') {
+      i += 1;
+      continue;
+    }
     i += 1; // skip '('
 
     const row = [];
@@ -63,6 +231,16 @@ export function parseInsertValues(valuesBlock) {
       if (valuesBlock[i] === ')') {
         i += 1;
         break;
+      }
+
+      // Skip optional charset / binary introducer (_utf8mb4'...', _binary'...', N'...')
+      let isHex = false;
+      if (valuesBlock[i] === '_' || valuesBlock[i] === 'N' || valuesBlock[i] === 'n') {
+        const intro = valuesBlock.slice(i).match(/^(?:_[A-Za-z0-9_]+|[Nn])\s*(?=')/);
+        if (intro) i += intro[0].length;
+      } else if ((valuesBlock[i] === 'X' || valuesBlock[i] === 'x') && valuesBlock[i + 1] === "'") {
+        isHex = true;
+        i += 1;
       }
 
       if (valuesBlock[i] === "'") {
@@ -76,6 +254,9 @@ export function parseInsertValues(valuesBlock) {
             else if (next === 'r') str += '\r';
             else if (next === 't') str += '\t';
             else if (next === '0') str += '\u0000';
+            else if (next === 'b') str += '\b';
+            else if (next === 'Z') str += '\u001a';
+            else if (next === '%' || next === '_') str += `\\${next}`;
             else str += next;
             i += 2;
             continue;
@@ -92,18 +273,43 @@ export function parseInsertValues(valuesBlock) {
           str += ch;
           i += 1;
         }
-        row.push(str);
+        row.push(isHex ? Buffer.from(str, 'hex').toString('utf8') : str);
       } else {
         let token = '';
-        while (i < len && valuesBlock[i] !== ',' && valuesBlock[i] !== ')') {
-          token += valuesBlock[i];
+        let parenDepth = 0;
+        let inQ = false;
+        while (i < len) {
+          const c = valuesBlock[i];
+          if (inQ) {
+            token += c;
+            if (c === '\\' && i + 1 < len) { token += valuesBlock[i + 1]; i += 2; continue; }
+            if (c === "'") inQ = false;
+            i += 1;
+            continue;
+          }
+          if (c === "'") { inQ = true; token += c; i += 1; continue; }
+          if (c === '(') { parenDepth += 1; token += c; i += 1; continue; }
+          if (c === ')') {
+            if (parenDepth === 0) break;
+            parenDepth -= 1;
+            token += c;
+            i += 1;
+            continue;
+          }
+          if (c === ',' && parenDepth === 0) break;
+          token += c;
           i += 1;
         }
         const trimmed = token.trim();
         if (/^NULL$/i.test(trimmed)) row.push(null);
-        else if (/^-?\d+$/.test(trimmed)) row.push(Number.parseInt(trimmed, 10));
-        else if (/^-?\d+\.\d+$/.test(trimmed)) row.push(Number.parseFloat(trimmed));
-        else row.push(trimmed);
+        else if (/^-?\d+$/.test(trimmed)) {
+          const n = Number(trimmed);
+          row.push(Number.isSafeInteger(n) ? n : trimmed);
+        } else if (/^-?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed) || /^-?\d+[eE][+-]?\d+$/.test(trimmed)) {
+          row.push(Number.parseFloat(trimmed));
+        } else {
+          row.push(trimmed);
+        }
       }
 
       while (i < len && /\s/.test(valuesBlock[i])) i += 1;
@@ -118,54 +324,17 @@ export function parseInsertValues(valuesBlock) {
   return rows;
 }
 
-/**
- * Splits a SQL script into top-level INSERT INTO statements cleanly without
- * breaking on semicolons inside single-quoted string literals.
- */
-function* iterateInsertStatements(sqlText) {
-  let i = 0;
-  const len = sqlText.length;
-
-  while (i < len) {
-    const start = sqlText.indexOf('INSERT INTO', i);
-    if (start === -1) break;
-
-    let j = start;
-    let inQuote = false;
-    while (j < len) {
-      const ch = sqlText[j];
-      if (inQuote) {
-        if (ch === '\\') {
-          j += 2;
-          continue;
-        }
-        if (ch === "'" && sqlText[j + 1] === "'") {
-          j += 2;
-          continue;
-        }
-        if (ch === "'") inQuote = false;
-      } else {
-        if (ch === "'") inQuote = true;
-        else if (ch === ';') {
-          yield sqlText.slice(start, j + 1);
-          j += 1;
-          break;
-        }
-      }
-      j += 1;
-    }
-    i = j;
-  }
-}
-
 function parseInsertStatement(stmt) {
-  const headerMatch = stmt.match(/^INSERT\s+INTO\s+`?([A-Za-z0-9_]+)`?\s*(?:\(([^)]+)\))?\s*VALUES\s*/i);
+  const clean = stripLeadingSqlComments(stmt);
+  const headerMatch = clean.match(
+    /^(?:INSERT(?:\s+LOW_PRIORITY|\s+DELAYED|\s+HIGH_PRIORITY)?(?:\s+IGNORE)?\s+INTO|REPLACE(?:\s+LOW_PRIORITY|\s+DELAYED)?\s+INTO)\s+(?:`?([A-Za-z0-9_]+)`?\.)?`?([A-Za-z0-9_]+)`?\s*(?:\(([^)]+)\))?\s*VALUES\s*/i
+  );
   if (!headerMatch) return null;
-  const table = headerMatch[1];
-  const columns = headerMatch[2]
-    ? headerMatch[2].split(',').map((c) => c.trim().replace(/^`|`$/g, ''))
+  const table = headerMatch[2];
+  const columns = headerMatch[3]
+    ? headerMatch[3].split(',').map((c) => c.trim().replace(/^`|`$/g, ''))
     : null;
-  const valuesPart = stmt.slice(headerMatch[0].length, stmt.endsWith(';') ? -1 : undefined);
+  const valuesPart = clean.slice(headerMatch[0].length, clean.endsWith(';') ? -1 : undefined);
   const tuples = parseInsertValues(valuesPart);
   return { table, columns, tuples };
 }
@@ -175,7 +344,7 @@ function detectPasswordAlgo(hash) {
   if (/^\$[PH]\$/.test(hash)) return 'wp_phpass';
   if (/^\$wp\$2[aby]\$/.test(hash)) return 'wp_bcrypt';
   if (/^\$2[aby]\$/.test(hash)) return 'bcrypt';
-  if (/^\$argon2/.test(hash)) return 'argon2';
+  if (/^\$argon2/.test(hash)) return 'argon2id';
   return 'unknown';
 }
 
@@ -190,6 +359,20 @@ function detectPageBuilder(content, metaMap) {
   return 'classic';
 }
 
+function parseElementorTree(rawVal) {
+  const val = firstScalar(rawVal);
+  if (!val) return null;
+  if (Array.isArray(val) || typeof val === 'object') return val;
+  if (typeof val === 'string') {
+    try {
+      return JSON.parse(val);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function extractElementorForms(node, acc = []) {
   if (!node) return acc;
   if (Array.isArray(node)) {
@@ -198,7 +381,7 @@ function extractElementorForms(node, acc = []) {
   }
   if (typeof node === 'object') {
     if (node.widgetType === 'form' && node.settings) {
-      acc.push({
+      acc.push(scrubSecrets({
         source: 'elementor-pro',
         id: node.id || null,
         name: node.settings.form_name || 'Elementor Form',
@@ -206,23 +389,51 @@ function extractElementorForms(node, acc = []) {
         emailTo: node.settings.email_to || null,
         emailSubject: node.settings.email_subject || null,
         submitActions: node.settings.submit_actions || []
-      });
+      }));
     }
     if (Array.isArray(node.elements)) extractElementorForms(node.elements, acc);
   }
   return acc;
 }
 
+function extractCustomFields(meta) {
+  const custom = {};
+  for (const [k, v] of Object.entries(meta)) {
+    if (k.startsWith('_')) continue; // skip WP/Woo/Elementor private keys
+    custom[k] = v;
+  }
+  return Object.keys(custom).length > 0 ? scrubSecrets(custom) : null;
+}
+
+function collectThumbnailRefs(text, refSet) {
+  if (typeof text !== 'string' || !text.includes('wp-content/uploads/')) return;
+  THUMBNAIL_URL_REGEX.lastIndex = 0;
+  let m;
+  while ((m = THUMBNAIL_URL_REGEX.exec(text)) !== null) {
+    refSet.add(m[1].replace(/\\/g, '/').replace(/^\/+/, ''));
+  }
+}
+
 export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHashes = false } = {}) {
   const tables = {};
+  const dynamicColumns = {};
+  const observedTables = new Set();
 
-  for (const stmt of iterateInsertStatements(sqlText)) {
+  for (const stmt of iterateSqlStatements(sqlText)) {
+    const created = parseCreateTableColumns(stmt);
+    if (created) {
+      dynamicColumns[created.table] = created.columns;
+      observedTables.add(created.table);
+      continue;
+    }
+
     const parsed = parseInsertStatement(stmt);
     if (!parsed) continue;
+    observedTables.add(parsed.table);
     if (!parsed.table.startsWith(prefix)) continue;
 
     const shortName = parsed.table.slice(prefix.length);
-    const cols = parsed.columns || DEFAULT_TABLE_COLUMNS[shortName];
+    const cols = parsed.columns || dynamicColumns[parsed.table] || DEFAULT_TABLE_COLUMNS[shortName];
     if (!cols) continue;
 
     if (!tables[shortName]) tables[shortName] = [];
@@ -235,19 +446,38 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     }
   }
 
+  const warnings = [];
+  if (Object.keys(tables).length === 0 && observedTables.size > 0) {
+    const guesses = [...observedTables]
+      .filter((t) => /_(posts|options|users)$/.test(t))
+      .map((t) => t.replace(/(posts|options|users)$/, ''));
+    const uniqueGuesses = [...new Set(guesses)];
+    warnings.push(
+      `No tables matched --prefix "${prefix}". Observed tables in dump: ${[...observedTables].slice(0, 8).join(', ')}` +
+      (uniqueGuesses.length > 0 ? `. Did you mean --prefix "${uniqueGuesses[0]}"?` : '')
+    );
+  }
+
   // Group postmeta by post_id
   const postMetaByPost = new Map();
   for (const row of tables.postmeta || []) {
     if (!postMetaByPost.has(row.post_id)) postMetaByPost.set(row.post_id, {});
     const map = postMetaByPost.get(row.post_id);
     const parsedVal = tryPhpUnserialize(row.meta_value);
-    if (map[row.meta_key] !== undefined) {
+    if (Object.hasOwn(map, row.meta_key)) {
       map[row.meta_key] = Array.isArray(map[row.meta_key])
         ? [...map[row.meta_key], parsedVal]
         : [map[row.meta_key], parsedVal];
     } else {
       map[row.meta_key] = parsedVal;
     }
+  }
+
+  // Group termmeta by term_id (WooCommerce category thumbnails & ACF term fields)
+  const termMetaByTerm = new Map();
+  for (const row of tables.termmeta || []) {
+    if (!termMetaByTerm.has(row.term_id)) termMetaByTerm.set(row.term_id, {});
+    termMetaByTerm.get(row.term_id)[row.meta_key] = tryPhpUnserialize(row.meta_value);
   }
 
   // Group usermeta by user_id
@@ -257,19 +487,27 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     userMetaByUser.get(row.user_id)[row.meta_key] = tryPhpUnserialize(row.meta_value);
   }
 
+  // Group commentmeta by comment_id (WooCommerce product review ratings)
+  const commentMetaById = new Map();
+  for (const row of tables.commentmeta || []) {
+    if (!commentMetaById.has(row.comment_id)) commentMetaById.set(row.comment_id, {});
+    commentMetaById.get(row.comment_id)[row.meta_key] = tryPhpUnserialize(row.meta_value);
+  }
+
   // Options map
   const optionsMap = {};
   for (const row of tables.options || []) {
     optionsMap[row.option_name] = tryPhpUnserialize(row.option_value);
   }
 
-  // Taxonomies
+  // Taxonomies (with termmeta e.g. thumbnail_id)
   const termsById = new Map((tables.terms || []).map((t) => [t.term_id, t]));
   const taxByTtid = new Map();
   const taxonomies = {};
   for (const tt of tables.term_taxonomy || []) {
     const term = termsById.get(tt.term_id);
     if (!term) continue;
+    const tmeta = termMetaByTerm.get(tt.term_id) || {};
     const entry = {
       termId: tt.term_id,
       termTaxonomyId: tt.term_taxonomy_id,
@@ -278,7 +516,8 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
       slug: term.slug,
       description: tt.description,
       parentTermId: tt.parent,
-      count: tt.count
+      count: tt.count,
+      thumbnailId: parseOptionalNumber(tmeta.thumbnail_id)
     };
     taxByTtid.set(tt.term_taxonomy_id, entry);
     if (!taxonomies[tt.taxonomy]) taxonomies[tt.taxonomy] = [];
@@ -298,6 +537,23 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     });
   }
 
+  // Order items grouped by order_id (legacy + HPOS)
+  const orderItemMetaById = new Map();
+  for (const row of tables.woocommerce_order_itemmeta || []) {
+    if (!orderItemMetaById.has(row.order_item_id)) orderItemMetaById.set(row.order_item_id, {});
+    orderItemMetaById.get(row.order_item_id)[row.meta_key] = tryPhpUnserialize(row.meta_value);
+  }
+  const orderItemsByOrder = new Map();
+  for (const item of tables.woocommerce_order_items || []) {
+    if (!orderItemsByOrder.has(item.order_id)) orderItemsByOrder.set(item.order_id, []);
+    orderItemsByOrder.get(item.order_id).push({
+      itemId: item.order_item_id,
+      name: item.order_item_name,
+      type: item.order_item_type,
+      meta: scrubSecrets(orderItemMetaById.get(item.order_item_id) || {})
+    });
+  }
+
   // Classify posts
   const pages = [];
   const posts = [];
@@ -310,6 +566,7 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
   const wcCoupons = [];
   const wcOrders = [];
   const navMenuItems = [];
+  const referencedThumbnails = new Set();
 
   for (const p of tables.posts || []) {
     const meta = postMetaByPost.get(p.ID) || {};
@@ -318,31 +575,33 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
       continue;
     }
 
+    // Track thumbnail URL references across content & Elementor trees
+    collectThumbnailRefs(p.post_content, referencedThumbnails);
+    const elRaw = firstScalar(meta._elementor_data);
+    if (typeof elRaw === 'string') collectThumbnailRefs(elRaw, referencedThumbnails);
+    const elTree = parseElementorTree(meta._elementor_data);
+    if (elTree) {
+      collectThumbnailRefs(JSON.stringify(elTree), referencedThumbnails);
+      for (const f of extractElementorForms(elTree)) {
+        forms.push({ ...f, status: p.post_status, pageId: p.ID, pageSlug: p.post_name });
+      }
+    }
+
     // Collect Yoast / RankMath SEO metadata
     const seoEntry = {
       legacyWpId: p.ID,
       postType: p.post_type,
+      status: p.post_status,
       slug: p.post_name,
-      title: meta._yoast_wpseo_title || meta.rank_math_title || null,
-      description: meta._yoast_wpseo_metadesc || meta.rank_math_description || null,
-      canonical: meta._yoast_wpseo_canonical || meta.rank_math_canonical_url || null,
-      ogTitle: meta['_yoast_wpseo_opengraph-title'] || meta.rank_math_facebook_title || null,
-      ogDescription: meta['_yoast_wpseo_opengraph-description'] || meta.rank_math_facebook_description || null,
-      ogImage: meta['_yoast_wpseo_opengraph-image'] || meta.rank_math_facebook_image || null
+      title: firstScalar(meta._yoast_wpseo_title) || firstScalar(meta.rank_math_title) || null,
+      description: firstScalar(meta._yoast_wpseo_metadesc) || firstScalar(meta.rank_math_description) || null,
+      canonical: firstScalar(meta._yoast_wpseo_canonical) || firstScalar(meta.rank_math_canonical_url) || null,
+      ogTitle: firstScalar(meta['_yoast_wpseo_opengraph-title']) || firstScalar(meta.rank_math_facebook_title) || null,
+      ogDescription: firstScalar(meta['_yoast_wpseo_opengraph-description']) || firstScalar(meta.rank_math_facebook_description) || null,
+      ogImage: firstScalar(meta['_yoast_wpseo_opengraph-image']) || firstScalar(meta.rank_math_facebook_image) || null
     };
-    if (Object.values(seoEntry).slice(3).some(Boolean)) {
+    if (Object.values(seoEntry).slice(4).some(Boolean)) {
       seo.push(seoEntry);
-    }
-
-    // Check embedded Elementor forms
-    if (typeof meta._elementor_data === 'string') {
-      try {
-        const elTree = JSON.parse(meta._elementor_data);
-        const found = extractElementorForms(elTree);
-        for (const f of found) forms.push({ ...f, pageId: p.ID, pageSlug: p.post_name });
-      } catch {
-        // ignore malformed json
-      }
     }
 
     if (p.post_type === 'attachment') {
@@ -353,50 +612,59 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
         description: p.post_content,
         mimeType: p.post_mime_type,
         guid: p.guid,
-        attachedFile: meta._wp_attached_file || null,
-        altText: meta._wp_attachment_image_alt || '',
-        metadata: meta._wp_attachment_metadata || null
+        attachedFile: firstScalar(meta._wp_attached_file) || null,
+        altText: firstScalar(meta._wp_attachment_image_alt) || '',
+        metadata: firstScalar(meta._wp_attachment_metadata) || null
       });
     } else if (p.post_type === 'page') {
-      pages.push({
+      pages.push(scrubSecrets({
         legacyWpId: p.ID,
         title: p.post_title,
         slug: p.post_name,
         status: p.post_status,
+        passwordProtected: Boolean(p.post_password),
         parentId: p.post_parent,
         menuOrder: p.menu_order,
         builder: detectPageBuilder(p.post_content, meta),
-        featuredImageId: meta._thumbnail_id ? Number(meta._thumbnail_id) : null,
-        template: meta._wp_page_template || 'default',
+        featuredImageId: parseOptionalNumber(meta._thumbnail_id),
+        template: firstScalar(meta._wp_page_template) || 'default',
         content: p.post_content,
+        elementorData: elTree || undefined,
+        bricksData: meta._bricks_page_content_2 || undefined,
+        wpbakeryCustomCss: firstScalar(meta._wpb_shortcodes_custom_css) || undefined,
+        customFields: extractCustomFields(meta) || undefined,
         publishedAt: p.post_date_gmt,
         modifiedAt: p.post_modified_gmt
-      });
+      }));
     } else if (p.post_type === 'post') {
-      posts.push({
+      posts.push(scrubSecrets({
         legacyWpId: p.ID,
         title: p.post_title,
         slug: p.post_name,
         status: p.post_status,
+        passwordProtected: Boolean(p.post_password),
         authorId: p.post_author,
         excerpt: p.post_excerpt,
         content: p.post_content,
-        featuredImageId: meta._thumbnail_id ? Number(meta._thumbnail_id) : null,
+        builder: detectPageBuilder(p.post_content, meta),
+        featuredImageId: parseOptionalNumber(meta._thumbnail_id),
         terms: assignedTerms,
+        customFields: extractCustomFields(meta) || undefined,
         publishedAt: p.post_date_gmt,
         modifiedAt: p.post_modified_gmt
-      });
+      }));
     } else if (p.post_type === 'wpcf7_contact_form') {
-      forms.push({
+      forms.push(scrubSecrets({
         source: 'contact-form-7',
         legacyWpId: p.ID,
+        status: p.post_status,
         title: p.post_title,
         slug: p.post_name,
-        template: meta._form || '',
-        mail: scrubSecrets(meta._mail || {}),
-        mail2: scrubSecrets(meta._mail_2 || {}),
-        messages: meta._messages || {}
-      });
+        template: firstScalar(meta._form) || '',
+        mail: firstScalar(meta._mail) || {},
+        mail2: firstScalar(meta._mail_2) || {},
+        messages: firstScalar(meta._messages) || {}
+      }));
     } else if (p.post_type === 'wpforms') {
       let wpformsData = {};
       try {
@@ -404,15 +672,17 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
       } catch {
         wpformsData = { raw: p.post_content };
       }
-      forms.push({
+      forms.push(scrubSecrets({
         source: 'wpforms',
         legacyWpId: p.ID,
+        status: p.post_status,
         title: p.post_title,
-        config: scrubSecrets(wpformsData)
-      });
+        config: wpformsData
+      }));
     } else if (p.post_type === 'product') {
       const productTypeTerm = assignedTerms.find((t) => t.taxonomy === 'product_type');
-      wcProducts.push({
+      const galleryRaw = firstScalar(meta._product_image_gallery);
+      wcProducts.push(scrubSecrets({
         legacyWpId: p.ID,
         title: p.post_title,
         slug: p.post_name,
@@ -420,98 +690,207 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
         productType: productTypeTerm ? productTypeTerm.slug : 'simple',
         shortDescription: p.post_excerpt,
         description: p.post_content,
-        sku: meta._sku || null,
-        regularPrice: meta._regular_price ?? null,
-        salePrice: meta._sale_price ?? null,
-        price: meta._price ?? null,
-        manageStock: meta._manage_stock === 'yes',
-        stockQuantity: meta._stock !== undefined && meta._stock !== null ? Number(meta._stock) : null,
-        stockStatus: meta._stock_status || 'instock',
-        virtual: meta._virtual === 'yes',
-        downloadable: meta._downloadable === 'yes',
-        downloadableFiles: meta._downloadable_files || null,
-        weight: meta._weight || null,
+        sku: firstScalar(meta._sku) || null,
+        regularPrice: firstScalar(meta._regular_price) ?? null,
+        salePrice: firstScalar(meta._sale_price) ?? null,
+        salePriceDatesFrom: firstScalar(meta._sale_price_dates_from) || null,
+        salePriceDatesTo: firstScalar(meta._sale_price_dates_to) || null,
+        price: firstScalar(meta._price) ?? null,
+        manageStock: firstScalar(meta._manage_stock) === 'yes',
+        stockQuantity: parseOptionalNumber(meta._stock),
+        lowStockAmount: parseOptionalNumber(meta._low_stock_amount),
+        backorders: firstScalar(meta._backorders) || 'no',
+        stockStatus: firstScalar(meta._stock_status) || 'instock',
+        virtual: firstScalar(meta._virtual) === 'yes',
+        downloadable: firstScalar(meta._downloadable) === 'yes',
+        downloadableFiles: firstScalar(meta._downloadable_files) || null,
+        externalUrl: firstScalar(meta._product_url) || null,
+        weight: firstScalar(meta._weight) || null,
         dimensions: {
-          length: meta._length || null,
-          width: meta._width || null,
-          height: meta._height || null
+          length: firstScalar(meta._length) || null,
+          width: firstScalar(meta._width) || null,
+          height: firstScalar(meta._height) || null
         },
-        featuredImageId: meta._thumbnail_id ? Number(meta._thumbnail_id) : null,
-        galleryImageIds: typeof meta._product_image_gallery === 'string' && meta._product_image_gallery
-          ? meta._product_image_gallery.split(',').map((id) => Number(id.trim())).filter(Boolean)
+        upsellIds: Array.isArray(meta._upsell_ids) ? meta._upsell_ids : [],
+        crosssellIds: Array.isArray(meta._crosssell_ids) ? meta._crosssell_ids : [],
+        featuredImageId: parseOptionalNumber(meta._thumbnail_id),
+        galleryImageIds: typeof galleryRaw === 'string' && galleryRaw
+          ? galleryRaw.split(',').map((id) => Number(id.trim())).filter(Number.isFinite)
           : [],
-        attributes: meta._product_attributes || {},
+        attributes: firstScalar(meta._product_attributes) || {},
         terms: assignedTerms,
         variations: []
-      });
+      }));
     } else if (p.post_type === 'product_variation') {
       const variationAttributes = {};
       for (const [k, v] of Object.entries(meta)) {
         if (k.startsWith('attribute_')) {
-          variationAttributes[k.slice('attribute_'.length)] = v;
+          variationAttributes[k.slice('attribute_'.length)] = firstScalar(v);
         }
       }
       wcVariations.push({
         legacyWpId: p.ID,
         parentProductId: p.post_parent,
         status: p.post_status,
-        sku: meta._sku || null,
-        regularPrice: meta._regular_price ?? null,
-        salePrice: meta._sale_price ?? null,
-        price: meta._price ?? null,
-        manageStock: meta._manage_stock === 'yes',
-        stockQuantity: meta._stock !== undefined && meta._stock !== null ? Number(meta._stock) : null,
-        stockStatus: meta._stock_status || 'instock',
-        imageId: meta._thumbnail_id ? Number(meta._thumbnail_id) : null,
+        sku: firstScalar(meta._sku) || null,
+        regularPrice: firstScalar(meta._regular_price) ?? null,
+        salePrice: firstScalar(meta._sale_price) ?? null,
+        price: firstScalar(meta._price) ?? null,
+        manageStock: firstScalar(meta._manage_stock) === 'yes',
+        stockQuantity: parseOptionalNumber(meta._stock),
+        stockStatus: firstScalar(meta._stock_status) || 'instock',
+        imageId: parseOptionalNumber(meta._thumbnail_id),
         attributes: variationAttributes
       });
     } else if (p.post_type === 'shop_coupon') {
       wcCoupons.push({
         legacyWpId: p.ID,
+        status: p.post_status,
         code: p.post_title,
         description: p.post_excerpt,
-        discountType: meta.discount_type || 'fixed_cart',
-        amount: meta.coupon_amount || '0',
-        freeShipping: meta.free_shipping === 'yes',
-        minimumAmount: meta.minimum_amount || null,
-        usageLimit: meta.usage_limit ? Number(meta.usage_limit) : null,
-        expiryDate: meta.date_expires || null
+        discountType: firstScalar(meta.discount_type) || 'fixed_cart',
+        amount: firstScalar(meta.coupon_amount) || '0',
+        freeShipping: firstScalar(meta.free_shipping) === 'yes',
+        minimumAmount: firstScalar(meta.minimum_amount) || null,
+        maximumAmount: firstScalar(meta.maximum_amount) || null,
+        productIds: firstScalar(meta.product_ids) || null,
+        excludeProductIds: firstScalar(meta.exclude_product_ids) || null,
+        usageLimit: parseOptionalNumber(meta.usage_limit),
+        expiryDate: firstScalar(meta.date_expires) || null
       });
     } else if (p.post_type === 'shop_order') {
       wcOrders.push({
+        source: 'legacy-post',
         legacyWpId: p.ID,
         status: p.post_status,
         createdAt: p.post_date_gmt,
-        currency: meta._order_currency || optionsMap.woocommerce_currency || 'USD',
-        total: meta._order_total || '0',
-        customerUserId: meta._customer_user ? Number(meta._customer_user) : null,
-        paymentMethod: meta._payment_method || null
+        currency: firstScalar(meta._order_currency) || optionsMap.woocommerce_currency || 'USD',
+        total: firstScalar(meta._order_total) || '0',
+        customerUserId: parseOptionalNumber(meta._customer_user),
+        paymentMethod: firstScalar(meta._payment_method) || null,
+        items: orderItemsByOrder.get(p.ID) || []
       });
     } else if (p.post_type === 'nav_menu_item') {
       navMenuItems.push({
         legacyWpId: p.ID,
         title: p.post_title,
         menuOrder: p.menu_order,
-        parentItemId: Number(meta._menu_item_menu_item_parent || 0),
-        itemType: meta._menu_item_type || null,
-        objectType: meta._menu_item_object || null,
-        objectId: meta._menu_item_object_id ? Number(meta._menu_item_object_id) : null,
-        customUrl: meta._menu_item_url || null,
+        parentItemId: parseOptionalNumber(meta._menu_item_menu_item_parent) || 0,
+        itemType: firstScalar(meta._menu_item_type) || null,
+        objectType: firstScalar(meta._menu_item_object) || null,
+        objectId: parseOptionalNumber(meta._menu_item_object_id),
+        customUrl: firstScalar(meta._menu_item_url) || null,
         menus: assignedTerms.filter((t) => t.taxonomy === 'nav_menu').map((t) => t.slug)
       });
-    } else if (!['acf-field', 'acf-field-group', 'custom_css', 'customize_changeset', 'wp_global_styles'].includes(p.post_type)) {
-      cpts.push({
+    } else if (!INTERNAL_POST_TYPES.has(p.post_type)) {
+      cpts.push(scrubSecrets({
         legacyWpId: p.ID,
         postType: p.post_type,
         title: p.post_title,
         slug: p.post_name,
         status: p.post_status,
+        passwordProtected: Boolean(p.post_password),
         excerpt: p.post_excerpt,
         content: p.post_content,
-        featuredImageId: meta._thumbnail_id ? Number(meta._thumbnail_id) : null,
+        featuredImageId: parseOptionalNumber(meta._thumbnail_id),
         terms: assignedTerms,
+        customFields: extractCustomFields(meta) || undefined,
         publishedAt: p.post_date_gmt
-      });
+      }));
+    }
+  }
+
+  // WooCommerce HPOS Orders (wp_wc_orders — default since WooCommerce 8.2+)
+  const hposAddressesByOrder = new Map();
+  for (const addr of tables.wc_order_addresses || []) {
+    if (!hposAddressesByOrder.has(addr.order_id)) hposAddressesByOrder.set(addr.order_id, {});
+    hposAddressesByOrder.get(addr.order_id)[addr.address_type] = {
+      firstName: addr.first_name,
+      lastName: addr.last_name,
+      city: addr.city,
+      state: addr.state,
+      postcode: addr.postcode,
+      country: addr.country
+    };
+  }
+  const seenOrderIds = new Set(wcOrders.map((o) => o.legacyWpId));
+  for (const ho of tables.wc_orders || []) {
+    if (seenOrderIds.has(ho.id) || ho.type === 'shop_order_refund') continue;
+    wcOrders.push({
+      source: 'hpos',
+      legacyWpId: ho.id,
+      status: ho.status,
+      createdAt: ho.date_created_gmt,
+      currency: ho.currency || optionsMap.woocommerce_currency || 'USD',
+      total: String(ho.total_amount ?? '0'),
+      taxAmount: String(ho.tax_amount ?? '0'),
+      customerUserId: parseOptionalNumber(ho.customer_id),
+      paymentMethod: ho.payment_method || null,
+      addresses: hposAddressesByOrder.get(ho.id) || undefined,
+      items: orderItemsByOrder.get(ho.id) || []
+    });
+  }
+  // Sort orders newest-first
+  wcOrders.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+
+  // Additional Form Plugins: Gravity Forms, Fluent Forms, Ninja Forms, Formidable
+  const gfMetaById = new Map((tables.gf_form_meta || []).map((m) => [m.form_id, m]));
+  for (const gf of tables.gf_form || []) {
+    if (gf.is_trash) continue;
+    const gfm = gfMetaById.get(gf.id) || {};
+    let displayMeta = gfm.display_meta;
+    if (typeof displayMeta === 'string') {
+      try { displayMeta = JSON.parse(displayMeta); } catch { /* keep string */ }
+    }
+    forms.push(scrubSecrets({
+      source: 'gravity-forms',
+      legacyWpId: gf.id,
+      status: gf.is_active ? 'publish' : 'inactive',
+      title: gf.title,
+      config: displayMeta || null
+    }));
+  }
+  for (const ff of tables.fluentform_forms || []) {
+    let fields = ff.form_fields;
+    if (typeof fields === 'string') {
+      try { fields = JSON.parse(fields); } catch { /* keep string */ }
+    }
+    forms.push(scrubSecrets({
+      source: 'fluent-forms',
+      legacyWpId: ff.id,
+      status: ff.status || 'published',
+      title: ff.title,
+      fields
+    }));
+  }
+  for (const nf of tables.nf3_forms || []) {
+    forms.push({ source: 'ninja-forms', legacyWpId: nf.id, status: 'publish', title: nf.title, key: nf.key });
+  }
+  for (const frm of tables.frm_forms || []) {
+    forms.push({ source: 'formidable', legacyWpId: frm.id, status: frm.status || 'published', title: frm.name, key: frm.form_key });
+  }
+
+  // Comments & WooCommerce Product Reviews
+  const comments = [];
+  const productReviews = [];
+  for (const c of tables.comments || []) {
+    if (c.comment_approved === 'spam' || c.comment_approved === 'trash') continue;
+    const cmeta = commentMetaById.get(c.comment_ID) || {};
+    const entry = {
+      legacyWpId: c.comment_ID,
+      postId: c.comment_post_ID,
+      author: c.comment_author,
+      date: c.comment_date_gmt,
+      content: c.comment_content,
+      approved: c.comment_approved === '1' || c.comment_approved === 1,
+      type: c.comment_type || 'comment',
+      rating: parseOptionalNumber(cmeta.rating),
+      verifiedOwner: cmeta.verified === '1' || cmeta.verified === 1
+    };
+    if (entry.type === 'review' || entry.rating !== null) {
+      productReviews.push(entry);
+    } else {
+      comments.push(entry);
     }
   }
 
@@ -522,11 +901,17 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     if (parent) parent.variations.push(v);
   }
 
-  // Users
+  // Users (including non-sensitive billing/shipping profile metadata)
   const capKey = `${prefix}capabilities`;
   const users = (tables.users || []).map((u) => {
     const um = userMetaByUser.get(u.ID) || {};
     const caps = um[capKey] && typeof um[capKey] === 'object' ? Object.keys(um[capKey]).filter((k) => um[capKey][k]) : [];
+    const billing = {};
+    const shipping = {};
+    for (const [mk, mv] of Object.entries(um)) {
+      if (mk.startsWith('billing_') && mv) billing[mk.slice(8)] = mv;
+      else if (mk.startsWith('shipping_') && mv) shipping[mk.slice(9)] = mv;
+    }
     const base = {
       legacyWpId: u.ID,
       username: u.user_login,
@@ -537,6 +922,8 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
       roles: caps,
       firstName: um.first_name || '',
       lastName: um.last_name || '',
+      billing: Object.keys(billing).length > 0 ? billing : undefined,
+      shipping: Object.keys(shipping).length > 0 ? shipping : undefined,
       passwordAlgo: detectPasswordAlgo(u.user_pass)
     };
     if (includePasswordHashes) {
@@ -545,7 +932,8 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     return base;
   });
 
-  // SMTP Configuration (strictly scrubbed)
+  // SMTP Configuration (supports Easy WP SMTP v1 `swpsmtp_options` AND v2+ `easy_wp_smtp`)
+  const easyWpSmtpOpt = optionsMap.easy_wp_smtp || optionsMap.swpsmtp_options || null;
   const smtp = scrubSecrets({
     detectedProvider: optionsMap.wp_mail_smtp
       ? 'wp-mail-smtp'
@@ -553,7 +941,7 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
         ? 'fluent-smtp'
         : optionsMap.postman_options
           ? 'post-smtp'
-          : optionsMap.swpsmtp_options
+          : easyWpSmtpOpt
             ? 'easy-wp-smtp'
             : 'wp-default',
     siteAdminEmail: optionsMap.admin_email || null,
@@ -561,10 +949,10 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     wpMailSmtp: optionsMap.wp_mail_smtp || null,
     fluentSmtp: optionsMap['fluentmail-settings'] || null,
     postSmtp: optionsMap.postman_options || null,
-    easyWpSmtp: optionsMap.swpsmtp_options || null
+    easyWpSmtp: easyWpSmtpOpt
   });
 
-  // Payment Gateways detected in wp_options (scrubbed!)
+  // Payment Gateways detected in wp_options (strictly scrubbed)
   const paymentGateways = {};
   for (const [k, v] of Object.entries(optionsMap)) {
     if (/^woocommerce_.*_settings$/.test(k) && v && typeof v === 'object') {
@@ -573,7 +961,7 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
   }
 
   const woocommerce = {
-    detected: wcProducts.length > 0 || Boolean(optionsMap.woocommerce_version),
+    detected: wcProducts.length > 0 || wcOrders.length > 0 || Boolean(optionsMap.woocommerce_version),
     version: optionsMap.woocommerce_version || null,
     currency: optionsMap.woocommerce_currency || 'USD',
     pricesIncludeTax: optionsMap.woocommerce_prices_include_tax === 'yes',
@@ -585,12 +973,20 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     products: wcProducts,
     orphanVariationsCount: wcVariations.filter((v) => !productsById.has(v.parentProductId)).length,
     coupons: wcCoupons,
+    reviews: productReviews,
     ordersSummary: {
       totalOrders: wcOrders.length,
       recentOrders: wcOrders.slice(0, 50)
     }
   };
 
+  // Handle sparse PHP active_plugins arrays (object with non-contiguous int keys after plugin deactivation)
+  const rawActivePlugins = optionsMap.active_plugins;
+  const activePlugins = Array.isArray(rawActivePlugins)
+    ? rawActivePlugins
+    : (rawActivePlugins && typeof rawActivePlugins === 'object' ? Object.values(rawActivePlugins) : []);
+
+  const pageOnFront = parseOptionalNumber(optionsMap.page_on_front);
   const siteOptions = {
     siteUrl: optionsMap.siteurl || null,
     homeUrl: optionsMap.home || null,
@@ -600,36 +996,87 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     template: optionsMap.template || null,
     permalinkStructure: optionsMap.permalink_structure || null,
     showOnFront: optionsMap.show_on_front || 'posts',
-    pageOnFront: optionsMap.page_on_front ? Number(optionsMap.page_on_front) : null,
-    pageForPosts: optionsMap.page_for_posts ? Number(optionsMap.page_for_posts) : null,
-    activePlugins: Array.isArray(optionsMap.active_plugins) ? optionsMap.active_plugins : []
+    pageOnFront,
+    pageForPosts: parseOptionalNumber(optionsMap.page_for_posts),
+    activePlugins
   };
 
-  const redirects = [];
-  for (const p of [...pages, ...posts]) {
-    if (p.slug) {
-      redirects.push({
-        from: `/?p=${p.legacyWpId}`,
-        to: p.post_type === 'page' ? `/${p.slug}` : `/blog/${p.slug}`,
-        status: 301
-      });
+  // Build accurate hierarchical paths for published pages + 301 redirects (including Redirection plugin)
+  const pagesById = new Map(pages.map((pg) => [pg.legacyWpId, pg]));
+  function resolvePagePath(pg) {
+    if (pageOnFront && pg.legacyWpId === pageOnFront) return '/';
+    const segments = [];
+    const visited = new Set();
+    let cur = pg;
+    while (cur && !visited.has(cur.legacyWpId)) {
+      visited.add(cur.legacyWpId);
+      if (cur.slug) segments.unshift(cur.slug);
+      cur = cur.parentId ? pagesById.get(cur.parentId) : null;
     }
+    return `/${segments.join('/')}`;
   }
 
+  const redirects = [];
+  for (const pg of pages) {
+    if (pg.status !== 'publish' || !pg.slug) continue;
+    const targetPath = resolvePagePath(pg);
+    redirects.push({ from: `/?page_id=${pg.legacyWpId}`, to: targetPath, status: 301, source: 'wordpress-page' });
+    redirects.push({ from: `/?p=${pg.legacyWpId}`, to: targetPath, status: 301, source: 'wordpress-page' });
+  }
+  for (const post of posts) {
+    if (post.status !== 'publish' || !post.slug) continue;
+    redirects.push({ from: `/?p=${post.legacyWpId}`, to: `/blog/${post.slug}`, status: 301, source: 'wordpress-post' });
+  }
+  for (const redir of tables.redirection_items || []) {
+    if (redir.status !== 'enabled') continue;
+    redirects.push({
+      from: redir.url,
+      to: redir.action_data,
+      status: Number(redir.action_code) || 301,
+      regex: Boolean(redir.regex),
+      source: 'redirection-plugin'
+    });
+  }
+
+  // Generate routes.json automatically for motion-token-extractor & judge-parity
+  const routeSet = new Set(['/']);
+  for (const pg of pages.filter((x) => x.status === 'publish' && x.slug)) {
+    routeSet.add(resolvePagePath(pg));
+  }
+  for (const post of posts.filter((x) => x.status === 'publish' && x.slug).slice(0, 10)) {
+    routeSet.add(`/blog/${post.slug}`);
+  }
+  if (woocommerce.detected) {
+    routeSet.add('/shop');
+    for (const prod of wcProducts.filter((x) => x.status === 'publish' && x.slug).slice(0, 10)) {
+      routeSet.add(`/product/${prod.slug}`);
+    }
+  }
+  const routes = { generatedAt: new Date().toISOString(), routes: [...routeSet] };
+
+  const countPublished = (arr) => arr.filter((x) => x.status === 'publish').length;
   const stats = {
     extractedAt: new Date().toISOString(),
     prefix,
+    warnings,
     counts: {
       pages: pages.length,
+      pagesPublished: countPublished(pages),
       posts: posts.length,
+      postsPublished: countPublished(posts),
       cpts: cpts.length,
       media: media.length,
+      referencedThumbnails: referencedThumbnails.size,
       users: users.length,
       forms: forms.length,
+      comments: comments.length,
+      productReviews: productReviews.length,
       seoEntries: seo.length,
+      redirects: redirects.length,
       menus: (taxonomies.nav_menu || []).length,
       menuItems: navMenuItems.length,
       wcProducts: wcProducts.length,
+      wcProductsPublished: countPublished(wcProducts),
       wcVariations: wcVariations.length,
       wcCoupons: wcCoupons.length,
       wcOrders: wcOrders.length
@@ -647,14 +1094,17 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     },
     media: {
       total: media.length,
+      referencedThumbnails: [...referencedThumbnails].sort(),
       items: media
     },
     users,
     forms,
+    comments,
     smtp,
     woocommerce,
     seo,
     redirects,
+    routes,
     siteOptions,
     stats
   };
@@ -664,11 +1114,12 @@ function parseArgs(argv) {
   const args = { prefix: 'wp_', includePasswordHashes: false };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--input' || a === '-i') args.input = argv[++i];
-    else if (a === '--out' || a === '-o') args.out = argv[++i];
-    else if (a === '--prefix' || a === '-p') args.prefix = argv[++i];
-    else if (a === '--include-password-hashes') args.includePasswordHashes = true;
-    else if (a === '--help' || a === '-h') args.help = true;
+    if (a === '--input' || a === '-i') { args.input = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--out' || a === '-o') { args.out = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--prefix' || a === '-p') { args.prefix = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--include-password-hashes') { args.includePasswordHashes = true; }
+    else if (a === '--help' || a === '-h') { args.help = true; }
+    else { throw new Error(`Unknown flag: ${a}`); }
   }
   return args;
 }
@@ -676,12 +1127,17 @@ function parseArgs(argv) {
 async function main() {
   const args = parseArgs(process.argv);
   if (args.help || !args.input || !args.out) {
-    console.log('Usage: node scripts/wp-sql-extractor.mjs --input <dump.sql|dump.sql.gz> --out <.wpreplica/manifests> [--prefix wp_] [--include-password-hashes]');
+    console.log([
+      'WPReplica WordPress/WooCommerce SQL Extractor (wpreplica-sql)',
+      '',
+      'Usage:',
+      '  wpreplica-sql --input <dump.sql|dump.sql.gz> --out <.wpreplica/manifests> [--prefix wp_] [--include-password-hashes]'
+    ].join('\n'));
     process.exit(args.help ? 0 : 1);
   }
 
   const rawBuf = fs.readFileSync(args.input);
-  const sqlText = args.input.endsWith('.gz')
+  const sqlText = /\.gz$/i.test(args.input)
     ? zlib.gunzipSync(rawBuf).toString('utf8')
     : rawBuf.toString('utf8');
 
@@ -700,10 +1156,12 @@ async function main() {
     'media-manifest.json': extracted.media,
     'users.json': extracted.users,
     'forms.json': extracted.forms,
+    'comments.json': extracted.comments,
     'smtp.json': extracted.smtp,
     'woocommerce.json': extracted.woocommerce,
     'seo.json': extracted.seo,
     'redirects.json': extracted.redirects,
+    'routes.json': extracted.routes,
     'site-options.json': extracted.siteOptions,
     'extraction-stats.json': extracted.stats
   };
@@ -712,11 +1170,14 @@ async function main() {
     fs.writeFileSync(path.join(args.out, filename), `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
   }
 
+  for (const w of extracted.stats.warnings) {
+    console.error(`Warning: ${w}`);
+  }
   console.log(`Extracted WordPress SQL into ${args.out}:`);
   console.log(JSON.stringify(extracted.stats.counts, null, 2));
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
+if (isMainEntrypoint(import.meta.url)) {
   main().catch((err) => {
     console.error(`Error: ${err.message}`);
     process.exit(1);

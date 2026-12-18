@@ -59,9 +59,9 @@
 }
 ```
 
-## Invariants Enforced by `scripts/lib/state-store.mjs`
+## Invariants Enforced by `scripts/lib/state-store.mjs` (`wpreplica-state`)
 
-1. Phase `4` through `9` **cannot** transition to `"done"` unless `judgeVerdict === "PASS"` and `verdictReport` points to an existing report file containing `"verdict": "PASS"`.
-2. Phase `3`+ **cannot** start unless `planApproved === true`.
-3. Every `judgeCycles` count exceeding `3` automatically sets phase status to `"escalated_to_user"` and halts further automatic retries.
-4. No secret values (`FTP_PASS`, `DB_PASSWORD`, `SMTP_PASS`, etc.) may ever appear in `.wpreplica/state.json`.
+1. Phase `4` through `9` **cannot** transition to `"done"` unless `judgeVerdict === "PASS"` and `verdictReport` points to an existing report file inside the workspace containing `"verdict": "PASS"`, matching `phase`, and `checksExecuted > 0`.
+2. Phase `3`+ **cannot** start or complete unless `planApproved === true`.
+3. Reaching `3` consecutive failed cycles (`judgeCycles >= 3`) automatically sets phase status to `"escalated_to_user"` and halts further automatic retries until explicitly reset after user intervention.
+4. No secret values (`FTP_PASS`, `DB_PASSWORD`, `SMTP_PASS`, credential URLs, or API keys) may ever appear in `.wpreplica/state.json`.

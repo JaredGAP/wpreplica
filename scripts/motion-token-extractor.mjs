@@ -1,70 +1,125 @@
 #!/usr/bin/env node
 /**
- * Live WordPress Design-Token & Animation Telemetry Extractor (Playwright).
+ * Live WordPress Design-Token & Animation Telemetry Extractor (wpreplica-motion).
  *
- * Visits the online WordPress site to capture:
- * 1. `design-tokens.json`: loaded web fonts, typography scale, CSS :root variables,
- *    computed brand color palette, border radii, box shadows, and container widths.
- * 2. `motion-telemetry.json`: stylesheet @keyframes, active CSS transitions,
- *    detected animation/carousel/Lottie libraries, scroll-reveal transforms/opacity
- *    deltas, and sticky header behavior.
+ * Uses Playwright against the live online site to extract:
+ * 1. `design-tokens.json`: deduplicated loaded web fonts, full typography scale
+ *    (body, h1..h6, p, small, a, button), CSS custom properties from :root, body,
+ *    and Elementor `.elementor-kit-*` (including inside @layer/@media/@supports),
+ *    brand palette, radii, shadows, container widths, and header/footer heights.
+ * 2. `motion-telemetry.json`: @keyframes (recursing nested CSS rules), transitions,
+ *    animation/carousel/smooth-scroll libraries (GSAP, ScrollTrigger, AOS, WOW,
+ *    Swiper, Slick, Owl, Lottie, Lenis, Locomotive Scroll, Elementor Motion),
+ *    per-stop scroll-reveal deltas, and sticky header mutations.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { isMainEntrypoint, loadPlaywright, requireFlagValue } from './lib/cli-utils.mjs';
+import { scrubString } from './lib/secret-scrubber.mjs';
 
 function parseArgs(argv) {
-  const args = { routes: ['/'], out: '.wpreplica/manifests' };
+  const args = { routes: [], out: '.wpreplica/manifests' };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--url') args.url = argv[++i];
-    else if (a === '--routes') args.routesFile = argv[++i];
-    else if (a === '--route') args.routes = [argv[++i]];
-    else if (a === '--out') args.out = argv[++i];
-    else if (a === '--help' || a === '-h') args.help = true;
+    if (a === '--url') { args.url = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--routes') { args.routesFile = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--route') { args.routes.push(requireFlagValue(argv, i, a)); i += 1; }
+    else if (a === '--out') { args.out = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--help' || a === '-h') { args.help = true; }
+    else { throw new Error(`Unknown flag: ${a}`); }
   }
   return args;
 }
 
-async function extractPageTelemetry(page, targetUrl) {
-  await page.goto(targetUrl, { waitUntil: 'networkidle', timeout: 45_000 });
-  await page.waitForTimeout(800);
+export function normalizeRouteList(rawRoutes) {
+  const list = Array.isArray(rawRoutes) ? rawRoutes : (rawRoutes?.routes || []);
+  return list
+    .map((entry) => {
+      if (typeof entry === 'string') return entry;
+      if (entry && typeof entry === 'object') return entry.route || entry.path || entry.url || null;
+      return null;
+    })
+    .filter(Boolean)
+    .map((r) => (r.startsWith('/') ? r : `/${r}`));
+}
 
-  // Initial snapshot before scrolling
+async function navigateResilient(page, targetUrl) {
+  await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+  try {
+    await page.waitForLoadState('networkidle', { timeout: 6_000 });
+  } catch {
+    // Live WP sites with persistent analytics/chat sockets may never reach networkidle
+  }
+  await page.waitForTimeout(600);
+}
+
+async function extractPageTelemetry(page, targetUrl) {
+  await navigateResilient(page, targetUrl);
+
   const initial = await page.evaluate(() => {
-    // 1. Loaded fonts & font links
-    const loadedFonts = Array.from(document.fonts || [])
-      .filter((f) => f.status === 'loaded')
-      .map((f) => ({ family: f.family, weight: f.weight, style: f.style }));
+    // 1. Deduplicated loaded fonts
+    const fontSeen = new Set();
+    const loadedFonts = [];
+    for (const f of Array.from(document.fonts || [])) {
+      if (f.status !== 'loaded') continue;
+      const key = `${f.family}|${f.weight}|${f.style}`;
+      if (fontSeen.has(key)) continue;
+      fontSeen.add(key);
+      loadedFonts.push({ family: f.family, weight: f.weight, style: f.style });
+    }
 
     const fontLinks = Array.from(document.querySelectorAll('link[rel="stylesheet"]'))
       .map((l) => l.href)
       .filter((href) => /fonts\.googleapis|typekit|use\.fontawesome|fonts/i.test(href));
 
-    // 2. :root CSS custom properties
+    // 2. Recursive stylesheet traversal (@layer, @media, @supports, :root, body, .elementor-kit-*)
     const rootStyle = getComputedStyle(document.documentElement);
+    const bodyStyle = document.body ? getComputedStyle(document.body) : rootStyle;
+    const kitEl = document.querySelector('[class*="elementor-kit-"]');
+    const kitStyle = kitEl ? getComputedStyle(kitEl) : null;
+
     const cssVars = {};
-    for (const sheet of Array.from(document.styleSheets)) {
-      try {
-        for (const rule of Array.from(sheet.cssRules || [])) {
-          if (rule.selectorText === ':root' || rule.selectorText === 'body') {
-            for (let i = 0; i < rule.style.length; i += 1) {
-              const prop = rule.style[i];
-              if (prop.startsWith('--')) {
-                cssVars[prop] = rootStyle.getPropertyValue(prop).trim();
-              }
+    const keyframes = [];
+
+    function walkRules(ruleList) {
+      for (const rule of Array.from(ruleList || [])) {
+        if (rule.type === CSSRule.KEYFRAMES_RULE) {
+          keyframes.push({ name: rule.name, cssText: rule.cssText.slice(0, 800) });
+          continue;
+        }
+        if (rule.cssRules && rule.cssRules.length > 0) {
+          walkRules(rule.cssRules);
+          continue;
+        }
+        const sel = rule.selectorText || '';
+        const isRoot = /\b:root\b/.test(sel);
+        const isBody = /\bbody\b/.test(sel);
+        const isKit = /\.elementor-kit-/.test(sel);
+        if (rule.style && (isRoot || isBody || isKit)) {
+          const targetStyle = isKit && kitStyle ? kitStyle : (isBody && !isRoot ? bodyStyle : rootStyle);
+          for (let i = 0; i < rule.style.length; i += 1) {
+            const prop = rule.style[i];
+            if (prop.startsWith('--')) {
+              const val = targetStyle.getPropertyValue(prop).trim() || rule.style.getPropertyValue(prop).trim();
+              if (val) cssVars[prop] = val;
             }
           }
         }
+      }
+    }
+
+    for (const sheet of Array.from(document.styleSheets)) {
+      try {
+        walkRules(sheet.cssRules);
       } catch {
         // cross-origin stylesheet
       }
     }
 
-    // 3. Typography scale
+    // 3. Full typography scale (body, h1..h6, p, small, a, button)
     const typography = {};
-    for (const sel of ['body', 'h1', 'h2', 'h3', 'h4', 'p', 'a', 'button']) {
+    for (const sel of ['body', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'small', 'a', 'button']) {
       const el = document.querySelector(sel);
       if (!el) continue;
       const cs = getComputedStyle(el);
@@ -78,37 +133,34 @@ async function extractPageTelemetry(page, targetUrl) {
       };
     }
 
-    // 4. Color palette & radii/shadows histogram
+    // 4. Layout dimensions & palette histogram
     const bgColors = new Map();
     const textColors = new Map();
     const radii = new Set();
     const shadows = new Set();
-    const nodes = Array.from(document.querySelectorAll('body, header, nav, main, section, article, footer, button, a, .card, [class*="btn"]')).slice(0, 250);
+    const maxWidths = new Set();
+
+    const nodes = Array.from(
+      document.querySelectorAll('body, header, nav, main, section, article, footer, button, a, .container, [class*="container"], [class*="wrapper"], [class*="btn"]')
+    ).slice(0, 250);
     for (const el of nodes) {
       const cs = getComputedStyle(el);
       if (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)') {
         bgColors.set(cs.backgroundColor, (bgColors.get(cs.backgroundColor) || 0) + 1);
       }
-      if (cs.color) {
-        textColors.set(cs.color, (textColors.get(cs.color) || 0) + 1);
-      }
+      if (cs.color) textColors.set(cs.color, (textColors.get(cs.color) || 0) + 1);
       if (cs.borderRadius && cs.borderRadius !== '0px') radii.add(cs.borderRadius);
       if (cs.boxShadow && cs.boxShadow !== 'none') shadows.add(cs.boxShadow);
+      if (cs.maxWidth && cs.maxWidth !== 'none' && cs.maxWidth !== '100%') maxWidths.add(cs.maxWidth);
     }
 
-    // 5. Keyframes & transition inventory
-    const keyframes = [];
-    for (const sheet of Array.from(document.styleSheets)) {
-      try {
-        for (const rule of Array.from(sheet.cssRules || [])) {
-          if (rule.type === CSSRule.KEYFRAMES_RULE) {
-            keyframes.push({ name: rule.name, cssText: rule.cssText.slice(0, 800) });
-          }
-        }
-      } catch {
-        // cross-origin stylesheet
-      }
-    }
+    const header = document.querySelector('header');
+    const footer = document.querySelector('footer');
+    const layout = {
+      containerMaxWidths: Array.from(maxWidths).slice(0, 8),
+      headerHeightPx: header ? Math.round(header.getBoundingClientRect().height) : null,
+      footerHeightPx: footer ? Math.round(footer.getBoundingClientRect().height) : null
+    };
 
     const transitions = [];
     for (const el of Array.from(document.querySelectorAll('a, button, header, nav, img, section, [class*="card"]')).slice(0, 120)) {
@@ -124,7 +176,7 @@ async function extractPageTelemetry(page, targetUrl) {
       }
     }
 
-    // 6. Motion libraries & attributes detected
+    // 5. Motion, carousel & smooth-scroll libraries
     const libraries = {
       gsap: Boolean(window.gsap),
       scrollTrigger: Boolean(window.ScrollTrigger),
@@ -134,11 +186,11 @@ async function extractPageTelemetry(page, targetUrl) {
       slick: Boolean(document.querySelector('.slick-slider')),
       owlCarousel: Boolean(document.querySelector('.owl-carousel')),
       lottie: Boolean(document.querySelector('lottie-player, dotlottie-player, [data-widget_type*="lottie"]')),
+      lenis: Boolean(window.Lenis || document.documentElement.classList.contains('lenis')),
+      locomotiveScroll: Boolean(window.LocomotiveScroll || document.querySelector('[data-scroll-container]')),
       elementorMotion: Boolean(document.querySelector('[data-settings*="motion_fx"], [data-settings*="_animation"], .elementor-invisible'))
     };
 
-    // 7. Header initial state
-    const header = document.querySelector('header');
     const headerBefore = header
       ? {
           height: header.getBoundingClientRect().height,
@@ -148,7 +200,6 @@ async function extractPageTelemetry(page, targetUrl) {
         }
       : null;
 
-    // 8. Candidate animated elements snapshot at y=0
     const tracked = Array.from(document.querySelectorAll('[data-aos], .wow, .elementor-invisible, [data-settings*="_animation"], section, article')).slice(0, 60);
     const beforeScroll = tracked.map((el, idx) => {
       el.setAttribute('data-wpreplica-track', String(idx));
@@ -171,6 +222,7 @@ async function extractPageTelemetry(page, targetUrl) {
         fontLinks,
         cssVariables: cssVars,
         typography,
+        layout,
         palette: {
           backgrounds: sortTop(bgColors),
           textColors: sortTop(textColors)
@@ -189,63 +241,61 @@ async function extractPageTelemetry(page, targetUrl) {
     };
   });
 
-  // Progressive scroll to trigger scroll-reveal & sticky header mutations
-  const totalHeight = await page.evaluate(() => document.body.scrollHeight);
+  // Sample mutations at EACH scroll checkpoint so reversible animations are captured
+  const totalHeight = await page.evaluate(() => (document.body ? document.body.scrollHeight : 0));
+  const mutatedByIdx = new Map();
+  let headerAfter = null;
+
   for (const frac of [0.25, 0.5, 0.75, 1.0]) {
     await page.evaluate((y) => window.scrollTo({ top: y, behavior: 'instant' }), Math.floor(totalHeight * frac));
     await page.waitForTimeout(450);
-  }
 
-  const afterScroll = await page.evaluate(() => {
-    const header = document.querySelector('header');
-    const headerAfter = header
-      ? {
-          height: header.getBoundingClientRect().height,
-          position: getComputedStyle(header).position,
-          backgroundColor: getComputedStyle(header).backgroundColor,
-          className: header.className
-        }
-      : null;
-
-    const trackedAfter = Array.from(document.querySelectorAll('[data-wpreplica-track]')).map((el) => {
-      const cs = getComputedStyle(el);
-      return {
-        idx: Number(el.getAttribute('data-wpreplica-track')),
-        opacity: cs.opacity,
-        transform: cs.transform
-      };
+    const snap = await page.evaluate(() => {
+      const header = document.querySelector('header');
+      const h = header
+        ? {
+            height: header.getBoundingClientRect().height,
+            position: getComputedStyle(header).position,
+            backgroundColor: getComputedStyle(header).backgroundColor,
+            className: header.className
+          }
+        : null;
+      const items = Array.from(document.querySelectorAll('[data-wpreplica-track]')).map((el) => {
+        const cs = getComputedStyle(el);
+        return { idx: Number(el.getAttribute('data-wpreplica-track')), opacity: cs.opacity, transform: cs.transform };
+      });
+      return { h, items };
     });
 
-    return { headerAfter, trackedAfter };
-  });
-
-  // Compute scroll-triggered transitions
-  const scrollMutatedElements = [];
-  const afterMap = new Map(afterScroll.trackedAfter.map((x) => [x.idx, x]));
-  for (const before of initial.motionInitial.beforeScroll) {
-    const after = afterMap.get(before.idx);
-    if (!after) continue;
-    if (before.opacity !== after.opacity || before.transform !== after.transform) {
-      scrollMutatedElements.push({
-        tag: before.tag,
-        className: before.className,
-        aos: before.aos,
-        from: { opacity: before.opacity, transform: before.transform },
-        to: { opacity: after.opacity, transform: after.transform }
-      });
+    headerAfter = snap.h;
+    for (const before of initial.motionInitial.beforeScroll) {
+      const cur = snap.items.find((x) => x.idx === before.idx);
+      if (!cur) continue;
+      if (before.opacity !== cur.opacity || before.transform !== cur.transform) {
+        if (!mutatedByIdx.has(before.idx)) {
+          mutatedByIdx.set(before.idx, {
+            tag: before.tag,
+            className: before.className,
+            aos: before.aos,
+            triggeredAtScrollFraction: frac,
+            from: { opacity: before.opacity, transform: before.transform },
+            to: { opacity: cur.opacity, transform: cur.transform }
+          });
+        }
+      }
     }
   }
 
   const headerChangedOnScroll = Boolean(
     initial.motionInitial.headerBefore &&
-    afterScroll.headerAfter &&
-    (initial.motionInitial.headerBefore.backgroundColor !== afterScroll.headerAfter.backgroundColor ||
-      initial.motionInitial.headerBefore.height !== afterScroll.headerAfter.height ||
-      initial.motionInitial.headerBefore.className !== afterScroll.headerAfter.className)
+    headerAfter &&
+    (initial.motionInitial.headerBefore.backgroundColor !== headerAfter.backgroundColor ||
+      initial.motionInitial.headerBefore.height !== headerAfter.height ||
+      initial.motionInitial.headerBefore.className !== headerAfter.className)
   );
 
   return {
-    routeUrl: targetUrl,
+    routeUrl: scrubString(targetUrl),
     designTokens: initial.designTokens,
     motionTelemetry: {
       libraries: initial.motionInitial.libraries,
@@ -254,8 +304,8 @@ async function extractPageTelemetry(page, targetUrl) {
       transitionsSample: initial.motionInitial.transitionsSample,
       stickyHeaderMutatesOnScroll: headerChangedOnScroll,
       headerBefore: initial.motionInitial.headerBefore,
-      headerAfter: afterScroll.headerAfter,
-      scrollMutatedElements
+      headerAfter,
+      scrollMutatedElements: Array.from(mutatedByIdx.values())
     }
   };
 }
@@ -263,17 +313,28 @@ async function extractPageTelemetry(page, targetUrl) {
 async function main() {
   const args = parseArgs(process.argv);
   if (args.help || !args.url) {
-    console.log('Usage: node scripts/motion-token-extractor.mjs --url <https://site.com> [--routes routes.json | --route /] [--out .wpreplica/manifests]');
+    console.log([
+      'WPReplica Live Design Token & Motion Telemetry Extractor (wpreplica-motion)',
+      '',
+      'Usage:',
+      '  wpreplica-motion --url <https://site.com> [--routes .wpreplica/manifests/routes.json | --route /] [--out .wpreplica/manifests]'
+    ].join('\n'));
     process.exit(args.help ? 0 : 1);
   }
 
-  let routes = args.routes;
-  if (args.routesFile && fs.existsSync(args.routesFile)) {
+  let routes = args.routes.length > 0 ? normalizeRouteList(args.routes) : ['/'];
+  if (args.routesFile) {
+    if (!fs.existsSync(args.routesFile)) {
+      throw new Error(`Routes manifest not found: ${args.routesFile}`);
+    }
     const raw = JSON.parse(fs.readFileSync(args.routesFile, 'utf8'));
-    routes = Array.isArray(raw) ? raw : raw.routes || ['/'];
+    routes = normalizeRouteList(raw);
+    if (routes.length === 0) {
+      throw new Error(`Routes manifest ${args.routesFile} contains 0 routes.`);
+    }
   }
 
-  const { chromium } = await import('playwright');
+  const { chromium } = await loadPlaywright();
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
@@ -283,8 +344,7 @@ async function main() {
 
   try {
     const base = args.url.replace(/\/+$/, '');
-    for (const r of routes) {
-      const routePath = r.startsWith('/') ? r : `/${r}`;
+    for (const routePath of routes) {
       const telemetry = await extractPageTelemetry(page, `${base}${routePath}`);
       designByRoute.push({ route: routePath, ...telemetry.designTokens });
       motionByRoute.push({ route: routePath, ...telemetry.motionTelemetry });
@@ -296,15 +356,16 @@ async function main() {
   fs.mkdirSync(args.out, { recursive: true });
   const designOut = path.join(args.out, 'design-tokens.json');
   const motionOut = path.join(args.out, 'motion-telemetry.json');
+  const safeBaseUrl = scrubString(args.url);
 
-  fs.writeFileSync(designOut, `${JSON.stringify({ extractedAt: new Date().toISOString(), baseUrl: args.url, routes: designByRoute }, null, 2)}\n`, 'utf8');
-  fs.writeFileSync(motionOut, `${JSON.stringify({ extractedAt: new Date().toISOString(), baseUrl: args.url, routes: motionByRoute }, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(designOut, `${JSON.stringify({ extractedAt: new Date().toISOString(), baseUrl: safeBaseUrl, routes: designByRoute }, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(motionOut, `${JSON.stringify({ extractedAt: new Date().toISOString(), baseUrl: safeBaseUrl, routes: motionByRoute }, null, 2)}\n`, 'utf8');
 
   console.log(`Design tokens saved -> ${designOut}`);
   console.log(`Motion telemetry saved -> ${motionOut}`);
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
+if (isMainEntrypoint(import.meta.url)) {
   main().catch((err) => {
     console.error(`Error: ${err.message}`);
     process.exit(1);

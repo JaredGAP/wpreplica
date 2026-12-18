@@ -20,22 +20,24 @@ Use this skill ONLY from **`wpreplica-judge`** (or when auditing a completed pha
 
 ## Step 2 — Run Quantitative Parity Script
 
-Execute `scripts/judge-parity.mjs` against the current phase's route manifest:
+Execute `wpreplica-judge` (`scripts/judge-parity.mjs`) against `.wpreplica/manifests/routes.json` (or specific `--route` flags for a Phase 5 batch):
 ```bash
-node scripts/judge-parity.mjs \
+wpreplica-judge \
   --live "https://example.com" \
   --local "http://localhost:3000" \
-  --routes ".wpreplica/manifests/phase-5-routes.json" \
+  --routes ".wpreplica/manifests/routes.json" \
   --out ".wpreplica/reports/phase-5" \
+  --verdict-out ".wpreplica/reports/phase-5-verdict.json" \
+  --phase 5 \
   --min-similarity 95
 ```
 This script produces:
-- Side-by-side screenshots: `live-<slug>-<viewport>.png`, `local-<slug>-<viewport>.png`, and `diff-<slug>-<viewport>.png` across `desktop` (`1440×900`), `tablet` (`768×1024`), and `mobile` (`390×844`).
-- Quantitative JSON report (`metrics.json`) with visual similarity %, console errors, broken images (`naturalWidth === 0`), HTTP `>= 400` responses, horizontal overflow pixels, computed font/color checks, and scroll-reveal animation settlement checks.
+- Side-by-side full-page screenshots: `live-<slug>-<viewport>.png`, `local-<slug>-<viewport>.png`, and `diff-<slug>-<viewport>.png` across `desktop` (`1440×900`), `tablet` (`768×1024`), and `mobile` (`390×844`).
+- Detailed `metrics.json` and canonical `phase-<N>-verdict.json` with visual similarity %, primary font family drift (live vs local), console/page errors, broken images, HTTP `>= 400` & `requestfailed` errors, horizontal overflow on all viewports, and in-viewport scroll-animation settlement checks.
 
-## Step 3 — Run Interactive Browser Verification
+## Step 3 — Run Interactive Browser Verification (Harness-Agnostic)
 
-Invoke the built-in `browser` subagent to:
+Use your harness's interactive browser automation tool (**Playwright MCP**, **Chrome DevTools MCP**, **Cursor Browser**, **built-in browser agent**, or a Playwright E2E script) to:
 1. Visually review side-by-side screenshots (`live-*.png` vs `local-*.png`) to catch semantic visual regressions (clipped buttons, misaligned icons, broken hover states, awkward wrapping).
 2. Execute live interactive journeys matching the current phase:
    - **Phase 4**: Login with a migrated WordPress user account; verify DB counts.

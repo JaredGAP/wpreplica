@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PNG } from 'pngjs';
-import { comparePngBuffers, evaluateParityRubric } from '../scripts/judge-parity.mjs';
+import { comparePngBuffers, evaluateParityRubric, slugifyRoute } from '../scripts/judge-parity.mjs';
 
 function makeSolidPng(width, height, [r, g, b, a = 255]) {
   const png = new PNG({ width, height });
@@ -14,57 +14,55 @@ function makeSolidPng(width, height, [r, g, b, a = 255]) {
   return PNG.sync.write(png);
 }
 
-test('comparePngBuffers computes 100% for identical PNGs and pads differing heights safely', () => {
-  const blueA = makeSolidPng(40, 40, [37, 99, 235]);
-  const blueB = makeSolidPng(40, 40, [37, 99, 235]);
-  const identical = comparePngBuffers(blueA, blueB);
-  assert.equal(identical.similarityPercent, 100);
-  assert.equal(identical.heightDeltaPx, 0);
-
-  const tallerBlue = makeSolidPng(40, 60, [37, 99, 235]);
-  const diffHeight = comparePngBuffers(blueA, tallerBlue);
-  assert.equal(diffHeight.heightDeltaPx, 20);
-  assert.ok(diffHeight.similarityPercent < 100 && diffHeight.similarityPercent > 50);
+test('comparePngBuffers detects missing white sections on height delta instead of masking with white padding', () => {
+  const whiteShort = makeSolidPng(40, 40, [255, 255, 255]);
+  const whiteTall = makeSolidPng(40, 80, [255, 255, 255]);
+  const cmp = comparePngBuffers(whiteTall, whiteShort);
+  assert.equal(cmp.heightDeltaPx, 40);
+  // Half the tall white page is missing -> must report ~50% similarity, NOT 100%!
+  assert.ok(cmp.similarityPercent <= 55, `Expected <=55% similarity on 50% missing white footer, got ${cmp.similarityPercent}%`);
 });
 
-test('evaluateParityRubric returns PASS when all gates meet thresholds and FAIL on any defect', () => {
-  const cleanResult = [
+test('evaluateParityRubric rejects empty results, NaN threshold, font drift, and desktop/tablet overflow', () => {
+  // Empty audit MUST FAIL
+  const emptyVerdict = evaluateParityRubric([], { minSimilarity: 95, phase: 5 });
+  assert.equal(emptyVerdict.verdict, 'FAIL');
+  assert.equal(emptyVerdict.defects[0].category, 'empty-audit');
+
+  // NaN / out-of-range threshold MUST throw
+  assert.throws(() => evaluateParityRubric([], { minSimilarity: Number.NaN }), RangeError);
+  assert.throws(() => evaluateParityRubric([], { minSimilarity: 150 }), RangeError);
+
+  // Font drift + tablet overflow MUST FAIL even when screenshots look 99% similar
+  const driftVerdict = evaluateParityRubric([
     {
-      route: '/',
-      viewport: 'mobile',
-      similarityPercent: 98.4,
+      route: '/about',
+      viewport: 'tablet',
+      similarityPercent: 99.1,
       heightDeltaPx: 0,
       screenshots: { live: 'a.png', local: 'b.png', diff: 'c.png' },
+      liveAudit: { fonts: { bodyFont: '"Inter", sans-serif', h1Font: '"Playfair Display", serif' } },
       localAudit: {
+        fonts: { bodyFont: 'Arial, sans-serif', h1Font: '"Playfair Display", serif' },
         consoleErrors: [],
         pageErrors: [],
         brokenImages: [],
         httpFailures: [],
-        horizontalOverflowPx: 0,
+        failedRequests: [],
+        horizontalOverflowPx: 12,
         stuckInvisibleCount: 0
       }
     }
-  ];
-  assert.equal(evaluateParityRubric(cleanResult, { minSimilarity: 95 }).verdict, 'PASS');
+  ], { minSimilarity: 95, phase: 5 });
 
-  const failingResult = [
-    {
-      route: '/shop',
-      viewport: 'mobile',
-      similarityPercent: 89.2,
-      heightDeltaPx: 120,
-      screenshots: { live: 'a.png', local: 'b.png', diff: 'c.png' },
-      localAudit: {
-        consoleErrors: ['TypeError: Cannot read properties of undefined'],
-        pageErrors: [],
-        brokenImages: ['http://localhost:3000/uploads/missing.jpg'],
-        httpFailures: [{ url: 'http://localhost:3000/uploads/missing.jpg', status: 404 }],
-        horizontalOverflowPx: 18,
-        stuckInvisibleCount: 2
-      }
-    }
-  ];
-  const evalFail = evaluateParityRubric(failingResult, { minSimilarity: 95 });
-  assert.equal(evalFail.verdict, 'FAIL');
-  assert.equal(evalFail.defects.length, 5); // console, broken-asset, visual-parity, mobile-overflow, animation-stuck
+  assert.equal(driftVerdict.verdict, 'FAIL');
+  const cats = driftVerdict.defects.map((d) => d.category);
+  assert.ok(cats.includes('font-drift'));
+  assert.ok(cats.includes('horizontal-overflow'));
+  assert.ok(driftVerdict.defects.every((d) => d.id.startsWith('DEF-5-') && d.remediation));
+});
+
+test('slugifyRoute avoids collisions between /a-b and /a/b', () => {
+  assert.equal(slugifyRoute('/'), 'home');
+  assert.notEqual(slugifyRoute('/a-b'), slugifyRoute('/a/b'));
 });
