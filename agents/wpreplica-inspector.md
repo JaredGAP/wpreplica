@@ -38,8 +38,8 @@ Always consult the matching skill before executing extraction tasks:
 Execute only fast metadata commands:
 1. Run `wpreplica-ftp triage --env .wpreplica/.env.local --out .wpreplica/manifests/triage-summary.json` to collect:
    - WordPress core version (`wp-includes/version.php`).
-   - Top-level tree & `wp-content/themes/` headers (`style.css` metadata, parent/child theme declarations, theme-based builders such as Bricks/Divi).
-   - `wp-content/plugins/` directory slugs & `wp-content/mu-plugins/` (classifying page builders, WooCommerce, Forms, SMTP, SEO, i18n, ACF/CPT, sliders, and backup plugins).
+   - Top-level tree, root-level media files (`rootMediaFiles`: `/*.mp4`, `*.pdf`, `*.svg`), `wp-content/themes/` headers (`style.css` metadata, parent/child theme declarations, theme-based builders such as Bricks/Divi/Betheme), and custom PHP page templates (`customPageTemplates`: `page-*.php`, `template-*.php`).
+   - `wp-content/plugins/` directory slugs & `wp-content/mu-plugins/` (classifying page builders including Elementor/ElementsKit/Yellow Pencil, WooCommerce, Forms, SMTP, SEO, i18n such as Polylang/WPML, ACF/CPT, sliders, and backup plugins) plus whether `wp-content/uploads/elementor/css/` exists (`hasElementorCss`).
    - Bounded `wp-content/uploads/` file count & MB estimate (WITHOUT downloading media yet).
    - Existing database backup candidates (`wp-content/updraft`, `wp-content/backups*`, `wp-content/ai1wm-backups`, root `*.sql`, `*.sql.gz`, `*.wpress`, `*.zip`, `*.tar.gz`).
 2. Pull `wp-config.php` to `.wpreplica/tmp/wp-config.php`, parse it safely AND sync raw DB credentials directly into gitignored `.wpreplica/.env.local`, then delete the temporary raw file immediately:
@@ -55,31 +55,50 @@ Execute only fast metadata commands:
    - **Path 3**: Shared-hosting `localhost`-only MySQL with no recent backup -> report `dbAccessStatus: "REQUIRES_USER_EXPORT"` to the Orchestrator so the user can drop a phpMyAdmin/cPanel `.sql` export into `.wpreplica/dumps/source.sql`, grant an SSH tunnel, or choose WP REST/WXR fallback.
 
 ### Mode C — Phase 3 Chunked Deep Forensic Extraction
-Run deterministic extractors sequentially, writing bounded JSON outputs to `.wpreplica/manifests/`:
-1. **Database & Serialized Metadata**:
+Run deterministic extractors sequentially, writing bounded JSON outputs to `.wpreplica/manifests/` and reference screenshots to `.wpreplica/refs/`:
+1. **Active Theme, Custom PHP Templates & Builder CSS Pull (Before SQL CSS Scan)**:
+   - Pull the active theme (and parent theme if child theme is used) via `wpreplica-ftp pull-dir`, PLUS `wp-content/uploads/elementor/css` (and Yellow Pencil CSS if present) so builder `background-image: url(...)` rules are available locally.
+   - Inspect any custom PHP page templates (`page-*.php`, `template-*.php`) for hardcoded cross-theme assets (`wp-content/themes/<other-theme>/assets/`) and pull those referenced asset folders as well.
+2. **Database, Polylang/WPML Translations, Permalinks & CSS Asset Extraction**:
    - Run:
      ```bash
-     wpreplica-sql --input <dump.sql|dump.sql.gz> --prefix <tablePrefix> --out .wpreplica/manifests [--include-password-hashes]
+     wpreplica-sql \
+       --input <dump.sql|dump.sql.gz> \
+       --prefix <tablePrefix> \
+       --css-dir .wpreplica/source/elementor-css \
+       --css-dir .wpreplica/source/theme/<stylesheet> \
+       --out .wpreplica/manifests [--include-password-hashes]
      ```
      *(Include `--include-password-hashes` ONLY when the user approved Seamless Dual-Hash Password Upgrade in Phase 2, keeping `.wpreplica/manifests/users.json` strictly gitignored.)*
-   - Outputs normalized manifests: `pages.json`, `posts.json`, `cpts.json`, `taxonomies.json`, `menus.json`, `media-manifest.json` (including `referencedThumbnails`), `users.json`, `forms.json`, `comments.json`, `smtp.json`, `woocommerce.json` (products, variations, HPOS & legacy orders, order items, coupons, reviews, shipping, taxes), `seo.json`, `redirects.json`, `routes.json`, `site-options.json` (including active theme `stylesheet` & parent `template`), and `extraction-stats.json`.
-2. **Active Theme Selective Pull**:
-   - Read `stylesheet` (active theme) and `template` (parent theme) from `.wpreplica/manifests/site-options.json`, then pull ONLY those directories via:
+   - Outputs normalized manifests: `pages.json` (with `route`, `language`, `translations`, `usesCustomPhpTemplate`, `hasEmptyPostContent`), `posts.json` (using true `permalink_structure` instead of hardcoded `/blog/`), `cpts.json`, `taxonomies.json`, `menus.json`, `media-manifest.json` (`items`, `referencedThumbnails`, `cssReferencedAssets`), `translations.json` (Polylang/WPML ES↔EN pairs), `users.json`, `forms.json`, `comments.json`, `smtp.json`, `woocommerce.json`, `seo.json`, `redirects.json`, `routes.json` (including language-prefixed routes), `site-options.json` (including `customPageTemplates` and `builderTemplates`), and `extraction-stats.json`.
+3. **Hybrid SQL + Live WP REST API & `<head>` SEO Reconciliation *(When SQL Snapshot Lags Live Site)***:
+   - Whenever the database dump is older than the live production site (common on `localhost`-only shared hosting), run:
      ```bash
-     wpreplica-ftp pull-dir --env .wpreplica/.env.local --remote wp-content/themes/<stylesheet> --dest .wpreplica/source/theme/<stylesheet>
+     wpreplica-rest-sync --url <liveUrl> --sql-manifests .wpreplica/manifests --out .wpreplica/manifests
      ```
-3. **Deduplicated Media Sync**:
+   - Reconciles live `/wp-json/wp/v2/{pages,posts,categories,tags,media}` and live HTML `<head>` SEO/hreflang/JSON-LD (`pages-live.json`, `posts-live.json`, `seo-head-live.json`, `routes-live.json`, `rest-sync-report.json`) while keeping SQL-only private records (`users.json`, `forms.json`, `redirects.json`, `smtp.json`) intact.
+4. **Deduplicated Media & Root-Media Sync**:
    - Run:
      ```bash
-     wpreplica-ftp sync-media --env .wpreplica/.env.local --manifest .wpreplica/manifests/media-manifest.json --dest .wpreplica/source/uploads --dedupe-thumbnails
+     wpreplica-ftp sync-media \
+       --env .wpreplica/.env.local \
+       --manifest .wpreplica/manifests/media-manifest.json \
+       --dest .wpreplica/source/uploads \
+       --dedupe-thumbnails --include-root-media
      ```
-   - Skips redundant WordPress auto-generated thumbnail crops ONLY when an unsuffixed original exists and the crop is not listed in `referencedThumbnails`, supporting resume-on-interrupt and skipping remote symlinks.
-4. **Live Design Tokens & Animation Telemetry**:
+   - Preserves originals, all `referencedThumbnails` & `cssReferencedAssets`, and copies root-level media (`/*.mp4`, `*.pdf`, etc.) into `_root-media/`.
+5. **Computed DOM Geometry Blueprints & Reference Screenshots (Mandatory Before Frontend Coding)**:
+   - Run:
+     ```bash
+     wpreplica-blueprint --url <liveUrl> --routes .wpreplica/manifests/routes.json --refs-out .wpreplica/refs --out .wpreplica/manifests
+     ```
+   - Saves viewport-width-clamped screenshots (`.wpreplica/refs/<slug>-{desktop,tablet,mobile}.png`) after full scroll, font/image readiness, and cookie/preloader dismissal, plus per-route Layout Blueprint JSONs (`.wpreplica/manifests/blueprints/<slug>.json`) capturing Header/Footer templates, shape dividers, computed section geometry, visible typography/images, sliders, videos, and absolute hotspots.
+6. **Live Design Tokens & Animation Telemetry**:
    - Run:
      ```bash
      wpreplica-motion --url <liveUrl> --routes .wpreplica/manifests/routes.json --out .wpreplica/manifests
      ```
-   - Captures `design-tokens.json` (deduplicated loaded fonts, `body`/`h1`–`h6`/`p`/`small`/`a`/`button` typography, `:root`/`body`/`.elementor-kit-*` CSS variables, palette, radii, shadows, container widths, header/footer heights) and `motion-telemetry.json` (`@keyframes`, transitions, GSAP/ScrollTrigger/AOS/WOW/Swiper/Slick/Owl/Lottie/Lenis/Locomotive/Elementor motion, per-stop scroll-reveal deltas, sticky header behavior).
+   - Captures `design-tokens.json` and `motion-telemetry.json`.
 
 ---
 

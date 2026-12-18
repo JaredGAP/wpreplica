@@ -73,6 +73,9 @@ const DEFAULT_TABLE_COLUMNS = {
     'id', 'url', 'match_url', 'match_data', 'regex', 'position', 'last_count',
     'last_access', 'group_id', 'status', 'action_type', 'action_code', 'action_data',
     'match_type', 'title'
+  ],
+  icl_translations: [
+    'translation_id', 'element_type', 'element_id', 'trid', 'language_code', 'source_language_code'
   ]
 };
 
@@ -84,10 +87,18 @@ const INTERNAL_POST_TYPES = new Set([
   'custom_css', 'customize_changeset', 'wp_global_styles', 'wp_navigation',
   'wp_template', 'wp_template_part', 'wp_block', 'oembed_cache',
   'user_request', 'scheduled-action', 'elementor_library', 'e-landing-page',
-  'flamingo_contact', 'flamingo_inbound', 'flamingo_outbound'
+  'elementskit_template', 'et_header_layout', 'et_footer_layout', 'et_body_layout',
+  'mfn_template', 'flamingo_contact', 'flamingo_inbound', 'flamingo_outbound'
+]);
+
+const BUILDER_TEMPLATE_POST_TYPES = new Set([
+  'elementskit_template', 'elementor_library', 'et_header_layout', 'et_footer_layout', 'et_body_layout', 'mfn_template'
 ]);
 
 const THUMBNAIL_URL_REGEX = /wp-content\/uploads\/([^\s"'()<>]+?-\d{2,4}x\d{2,4}(?:@2x)?\.(?:jpe?g|png|webp|gif|avif))/gi;
+const CSS_URL_REGEX = /url\(\s*['"]?([^'")\s]+)['"]?\s*\)/gi;
+const UPLOAD_ASSET_REGEX = /wp-content\/uploads\/([^\s"'()<>?#]+)/i;
+const THEME_ASSET_REGEX = /wp-content\/themes\/([^\s"'()<>?#]+)/i;
 
 /**
  * Helper to read a single scalar safely even when WordPress stored duplicate postmeta rows.
@@ -484,7 +495,112 @@ function collectThumbnailRefs(text, refSet) {
   }
 }
 
-export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHashes = false } = {}) {
+function collectCssUrlsFromText(cssText, sourceLabel, cssAssetMap, refSet) {
+  if (typeof cssText !== 'string' || !cssText.includes('url(')) return;
+  CSS_URL_REGEX.lastIndex = 0;
+  let m;
+  while ((m = CSS_URL_REGEX.exec(cssText)) !== null) {
+    const rawUrl = m[1].trim();
+    if (!rawUrl || rawUrl.startsWith('data:') || rawUrl.startsWith('#')) continue;
+    collectThumbnailRefs(rawUrl, refSet);
+    const upMatch = rawUrl.match(UPLOAD_ASSET_REGEX);
+    const thMatch = rawUrl.match(THEME_ASSET_REGEX);
+    const key = upMatch
+      ? `wp-content/uploads/${upMatch[1].replace(/\\/g, '/').replace(/^\/+/, '')}`
+      : (thMatch ? `wp-content/themes/${thMatch[1].replace(/\\/g, '/').replace(/^\/+/, '')}` : rawUrl);
+    if (!cssAssetMap.has(key)) {
+      cssAssetMap.set(key, {
+        assetPath: key,
+        uploadRelativePath: upMatch ? upMatch[1].replace(/\\/g, '/').replace(/^\/+/, '') : null,
+        sourceCss: sourceLabel
+      });
+    }
+  }
+}
+
+/**
+ * Recursively scans Elementor (`uploads/elementor/css/post-*.css`), Yellow Pencil,
+ * and active theme CSS directories for `background-image: url(...)` / `@font-face`
+ * asset references so no builder-only asset is missed by `media-manifest.json`.
+ */
+export function scanCssDirectoriesForAssets(cssDirs = []) {
+  const cssAssetMap = new Map();
+  const referencedThumbnails = new Set();
+
+  function walk(dir, rootDir) {
+    if (!fs.existsSync(dir)) return;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, rootDir);
+      } else if (entry.isFile() && /\.css$/i.test(entry.name)) {
+        try {
+          const css = fs.readFileSync(full, 'utf8');
+          const relLabel = path.relative(rootDir, full).replace(/\\/g, '/') || entry.name;
+          collectCssUrlsFromText(css, relLabel, cssAssetMap, referencedThumbnails);
+        } catch { /* ignore unreadable css */ }
+      }
+    }
+  }
+
+  for (const dir of cssDirs || []) {
+    if (!dir || !fs.existsSync(dir)) continue;
+    const stat = fs.statSync(dir);
+    if (stat.isFile() && /\.css$/i.test(dir)) {
+      const css = fs.readFileSync(dir, 'utf8');
+      collectCssUrlsFromText(css, path.basename(dir), cssAssetMap, referencedThumbnails);
+    } else if (stat.isDirectory()) {
+      walk(dir, dir);
+    }
+  }
+
+  return {
+    cssReferencedAssets: [...cssAssetMap.values()].sort((a, b) => a.assetPath.localeCompare(b.assetPath)),
+    referencedThumbnails: [...referencedThumbnails].sort()
+  };
+}
+
+/**
+ * Resolves a WordPress post permalink using `wp_options.permalink_structure`
+ * (e.g. `/%postname%/`, `/blog/%postname%/`, `/%year%/%monthnum%/%postname%/`,
+ * `/%category%/%postname%/`) and optional i18n language prefix.
+ */
+export function resolvePostPermalink(post, permalinkStructure, langPrefix = '') {
+  const cleanSlug = String(post.slug || '').replace(/^\/+|\/+$/g, '');
+  if (!cleanSlug) return null;
+
+  const prefixClean = langPrefix ? `/${String(langPrefix).replace(/^\/+|\/+$/g, '')}` : '';
+  const rawStruct = typeof permalinkStructure === 'string' ? permalinkStructure.trim() : '';
+
+  if (!rawStruct) {
+    return `${prefixClean}/blog/${cleanSlug}`;
+  }
+
+  const dateStr = String(post.publishedAt || '1970-01-01');
+  const dm = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const year = dm ? dm[1] : '1970';
+  const monthnum = dm ? dm[2] : '01';
+  const day = dm ? dm[3] : '01';
+  const firstCat = (post.terms || []).find((t) => t.taxonomy === 'category')?.slug || 'uncategorized';
+
+  let resolved = rawStruct
+    .replace(/%postname%/g, cleanSlug)
+    .replace(/%post_id%/g, String(post.legacyWpId ?? ''))
+    .replace(/%year%/g, year)
+    .replace(/%monthnum%/g, monthnum)
+    .replace(/%day%/g, day)
+    .replace(/%category%/g, firstCat)
+    .replace(/%author%/g, String(post.authorId ?? 'author'))
+    .replace(/\/+/g, '/');
+
+  if (!resolved.startsWith('/')) resolved = `/${resolved}`;
+  resolved = resolved.replace(/\/+$/, '') || '/';
+  return `${prefixClean}${resolved}`.replace(/\/+/g, '/');
+}
+
+export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHashes = false, cssDirs = [] } = {}) {
   const tables = Object.create(null);
   const dynamicColumns = Object.create(null);
   const observedTables = new Set();
@@ -636,7 +752,16 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
   const wcCoupons = [];
   const wcOrders = [];
   const navMenuItems = [];
+  const builderTemplates = [];
   const referencedThumbnails = new Set();
+  const cssAssetMap = new Map();
+
+  // Scan external builder / theme CSS directories if provided (`--css-dir`)
+  if (Array.isArray(cssDirs) && cssDirs.length > 0) {
+    const scanned = scanCssDirectoriesForAssets(cssDirs);
+    for (const t of scanned.referencedThumbnails) referencedThumbnails.add(t);
+    for (const a of scanned.cssReferencedAssets) cssAssetMap.set(a.assetPath, a);
+  }
 
   for (const p of tables.posts || []) {
     const meta = postMetaByPost.get(p.ID) || {};
@@ -645,10 +770,17 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
       continue;
     }
 
-    // Track thumbnail URL references across content & Elementor trees
+    // Track thumbnail & CSS background-image URL references across content, Elementor, WPBakery, Yellow Pencil & custom CSS
     collectThumbnailRefs(p.post_content, referencedThumbnails);
     const elRaw = firstScalar(meta._elementor_data);
     if (typeof elRaw === 'string') collectThumbnailRefs(elRaw, referencedThumbnails);
+    const wpbCss = firstScalar(meta._wpb_shortcodes_custom_css);
+    if (typeof wpbCss === 'string') collectCssUrlsFromText(wpbCss, `post:${p.ID}:wpb_css`, cssAssetMap, referencedThumbnails);
+    const ypCss = firstScalar(meta._wt_css) || firstScalar(meta._yp_page_css);
+    if (typeof ypCss === 'string') collectCssUrlsFromText(ypCss, `post:${p.ID}:yellow_pencil`, cssAssetMap, referencedThumbnails);
+    if (p.post_type === 'custom_css' && typeof p.post_content === 'string') {
+      collectCssUrlsFromText(p.post_content, `custom_css:${p.post_name || p.ID}`, cssAssetMap, referencedThumbnails);
+    }
     const elTree = parseElementorTree(meta._elementor_data);
     if (elTree) {
       collectThumbnailRefs(JSON.stringify(elTree), referencedThumbnails);
@@ -687,6 +819,7 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
         metadata: firstScalar(meta._wp_attachment_metadata) || null
       });
     } else if (p.post_type === 'page') {
+      const pageTemplate = firstScalar(meta._wp_page_template) || 'default';
       pages.push(scrubSecrets({
         legacyWpId: p.ID,
         title: p.post_title,
@@ -697,7 +830,9 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
         menuOrder: p.menu_order,
         builder: detectPageBuilder(p.post_content, meta),
         featuredImageId: parseOptionalNumber(meta._thumbnail_id),
-        template: firstScalar(meta._wp_page_template) || 'default',
+        template: pageTemplate,
+        usesCustomPhpTemplate: pageTemplate !== 'default' && !/^(elementor_header_footer|elementor_canvas)$/i.test(pageTemplate),
+        hasEmptyPostContent: !String(p.post_content || '').trim() && !elTree,
         content: p.post_content,
         elementorData: elTree || undefined,
         bricksData: meta._bricks_page_content_2 || undefined,
@@ -705,6 +840,17 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
         customFields: extractCustomFields(meta) || undefined,
         publishedAt: p.post_date_gmt,
         modifiedAt: p.post_modified_gmt
+      }));
+    } else if (BUILDER_TEMPLATE_POST_TYPES.has(p.post_type)) {
+      builderTemplates.push(scrubSecrets({
+        legacyWpId: p.ID,
+        postType: p.post_type,
+        title: p.post_title,
+        slug: p.post_name,
+        status: p.post_status,
+        templateType: firstScalar(meta.elementskit_template_type) || firstScalar(meta._elementor_template_type) || p.post_type,
+        condition: firstScalar(meta.elementskit_template_condition_a) || firstScalar(meta._elementor_conditions) || null,
+        hasElementorData: Boolean(elTree)
       }));
     } else if (p.post_type === 'post') {
       posts.push(scrubSecrets({
@@ -1094,6 +1240,191 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
 
   const showOnFront = optionsMap.show_on_front || 'posts';
   const pageOnFront = parseOptionalNumber(optionsMap.page_on_front);
+
+  // Polylang & WPML i18n language & translation-pair extraction
+  const polylangOpt = optionsMap.polylang && typeof optionsMap.polylang === 'object' ? optionsMap.polylang : null;
+  const wpmlOpt = optionsMap.icl_sitepress_settings && typeof optionsMap.icl_sitepress_settings === 'object'
+    ? optionsMap.icl_sitepress_settings
+    : null;
+  const i18nPlugin = (polylangOpt || (taxonomies.language && taxonomies.language.length > 0))
+    ? 'polylang'
+    : ((wpmlOpt || (tables.icl_translations && tables.icl_translations.length > 0)) ? 'wpml' : null);
+
+  const langByPostId = new Map();
+  const translationPairMapByPost = new Map(); // postId -> { es: 10, en: 20 }
+  const rawTranslationGroups = [];
+
+  // 1. Polylang `language` taxonomy -> postId language assignment
+  for (const [objId, objTerms] of termsByObject.entries()) {
+    const langTerm = objTerms.find((t) => t.taxonomy === 'language');
+    if (langTerm && langTerm.slug) {
+      langByPostId.set(Number(objId), langTerm.slug.toLowerCase());
+    }
+  }
+  // 2. Polylang `post_translations` taxonomy (`description` = serialized PHP `a:2:{s:2:"es";i:10;s:2:"en";i:20;}`)
+  for (const pt of taxonomies.post_translations || []) {
+    const parsedMap = tryPhpUnserialize(pt.description);
+    if (!parsedMap || typeof parsedMap !== 'object' || Array.isArray(parsedMap)) continue;
+    const cleanPair = {};
+    for (const [langCode, targetPostId] of Object.entries(parsedMap)) {
+      const pid = parseOptionalNumber(targetPostId);
+      if (pid === null) continue;
+      const code = String(langCode).toLowerCase();
+      cleanPair[code] = pid;
+      if (!langByPostId.has(pid)) langByPostId.set(pid, code);
+    }
+    if (Object.keys(cleanPair).length > 0) {
+      rawTranslationGroups.push({ groupId: pt.slug || `pll-${pt.termId}`, byLang: cleanPair });
+      for (const pid of Object.values(cleanPair)) {
+        translationPairMapByPost.set(pid, cleanPair);
+      }
+    }
+  }
+  // 3. WPML `icl_translations` fallback
+  if (tables.icl_translations && tables.icl_translations.length > 0) {
+    const wpmlGroups = new Map();
+    for (const row of tables.icl_translations) {
+      if (!String(row.element_type || '').startsWith('post_')) continue;
+      const pid = parseOptionalNumber(row.element_id);
+      const code = String(row.language_code || '').toLowerCase();
+      if (pid === null || !code) continue;
+      langByPostId.set(pid, code);
+      const trid = String(row.trid);
+      if (!wpmlGroups.has(trid)) wpmlGroups.set(trid, {});
+      wpmlGroups.get(trid)[code] = pid;
+    }
+    for (const [trid, byLang] of wpmlGroups.entries()) {
+      rawTranslationGroups.push({ groupId: `wpml-${trid}`, byLang });
+      for (const pid of Object.values(byLang)) {
+        translationPairMapByPost.set(pid, byLang);
+      }
+    }
+  }
+
+  const detectedLanguages = (taxonomies.language || []).map((l) => ({
+    slug: l.slug.toLowerCase(),
+    name: l.name
+  }));
+  if (detectedLanguages.length === 0 && langByPostId.size > 0) {
+    for (const slug of new Set(langByPostId.values())) {
+      detectedLanguages.push({ slug, name: slug.toUpperCase() });
+    }
+  }
+  const defaultLang = String(
+    polylangOpt?.default_lang ||
+    wpmlOpt?.default_language ||
+    detectedLanguages[0]?.slug ||
+    ''
+  ).toLowerCase() || null;
+  const hideDefaultLang = polylangOpt
+    ? (polylangOpt.hide_default === undefined ? true : Boolean(Number(polylangOpt.hide_default)))
+    : true;
+
+  // Identify front-page IDs across all translated languages (e.g. ES home = 10 -> '/', EN home = 20 -> '/en/')
+  const frontPageIds = new Set();
+  if (showOnFront === 'page' && pageOnFront) {
+    frontPageIds.add(pageOnFront);
+    const homeTranslations = translationPairMapByPost.get(pageOnFront);
+    if (homeTranslations) {
+      for (const pid of Object.values(homeTranslations)) frontPageIds.add(pid);
+    }
+  }
+
+  function langPrefixForPost(postId) {
+    const lang = langByPostId.get(Number(postId));
+    if (!lang) return '';
+    if (hideDefaultLang && defaultLang && lang === defaultLang) return '';
+    return lang;
+  }
+
+  // Build accurate hierarchical paths for published pages + real post permalinks + Polylang/WPML prefixes
+  const cleanSlug = (s) => String(s || '').replace(/^\/+|\/+$/g, '');
+  const pagesById = new Map(pages.map((pg) => [pg.legacyWpId, pg]));
+  function resolvePagePath(pg) {
+    const langPrefix = langPrefixForPost(pg.legacyWpId);
+    if (frontPageIds.has(pg.legacyWpId)) {
+      return langPrefix ? `/${langPrefix}/` : '/';
+    }
+    const segments = [];
+    const visited = new Set();
+    let cur = pg;
+    while (cur && !visited.has(cur.legacyWpId)) {
+      visited.add(cur.legacyWpId);
+      const seg = cleanSlug(cur.slug);
+      if (seg) segments.unshift(seg);
+      cur = cur.parentId ? pagesById.get(cur.parentId) : null;
+    }
+    const basePath = `/${segments.join('/')}`;
+    return langPrefix ? `/${langPrefix}${basePath}` : basePath;
+  }
+
+  const routeByPostId = new Map();
+  for (const pg of pages) {
+    const pgRoute = resolvePagePath(pg);
+    pg.route = pgRoute;
+    const lang = langByPostId.get(Number(pg.legacyWpId)) || defaultLang || null;
+    if (lang) pg.language = lang;
+    routeByPostId.set(Number(pg.legacyWpId), pgRoute);
+  }
+  for (const post of posts) {
+    const postRoute = resolvePostPermalink(post, optionsMap.permalink_structure, langPrefixForPost(post.legacyWpId));
+    post.route = postRoute;
+    const lang = langByPostId.get(Number(post.legacyWpId)) || defaultLang || null;
+    if (lang) post.language = lang;
+    if (postRoute) routeByPostId.set(Number(post.legacyWpId), postRoute);
+  }
+
+  // Resolve full route-level translation pairs for `translations.json`, `hreflang`, and language switchers
+  const resolvedTranslationGroups = rawTranslationGroups.map((grp) => {
+    const entries = {};
+    for (const [langCode, pid] of Object.entries(grp.byLang)) {
+      entries[langCode] = {
+        legacyWpId: pid,
+        route: routeByPostId.get(pid) || null
+      };
+    }
+    return { groupId: grp.groupId, translations: entries };
+  });
+
+  // Attach route-level `translations` map to each page & post
+  for (const pg of pages) {
+    const pair = translationPairMapByPost.get(Number(pg.legacyWpId));
+    if (pair) {
+      const map = {};
+      for (const [code, pid] of Object.entries(pair)) {
+        map[code] = { legacyWpId: pid, route: routeByPostId.get(pid) || null };
+      }
+      pg.translations = map;
+    }
+  }
+  for (const post of posts) {
+    const pair = translationPairMapByPost.get(Number(post.legacyWpId));
+    if (pair) {
+      const map = {};
+      for (const [code, pid] of Object.entries(pair)) {
+        map[code] = { legacyWpId: pid, route: routeByPostId.get(pid) || null };
+      }
+      post.translations = map;
+    }
+  }
+
+  // Group custom PHP page templates (`page-*.php`) so Phase 3 pulls their PHP & theme assets
+  const customTemplatesMap = new Map();
+  for (const pg of pages) {
+    if (!pg.usesCustomPhpTemplate) continue;
+    if (!customTemplatesMap.has(pg.template)) customTemplatesMap.set(pg.template, []);
+    customTemplatesMap.get(pg.template).push({
+      legacyWpId: pg.legacyWpId,
+      slug: pg.slug,
+      route: pg.route,
+      hasEmptyPostContent: pg.hasEmptyPostContent
+    });
+  }
+  const customPageTemplates = [...customTemplatesMap.entries()].map(([templateFile, tplPages]) => ({
+    templateFile,
+    pages: tplPages
+  }));
+
   const siteOptions = scrubSecrets({
     siteUrl: optionsMap.siteurl || null,
     homeUrl: optionsMap.home || null,
@@ -1105,37 +1436,28 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     showOnFront,
     pageOnFront,
     pageForPosts: parseOptionalNumber(optionsMap.page_for_posts),
+    i18n: {
+      plugin: i18nPlugin,
+      defaultLang,
+      hideDefaultLang,
+      languages: detectedLanguages
+    },
+    customPageTemplates,
+    builderTemplates,
     activePlugins
   });
-
-  // Build accurate hierarchical paths for published pages + 301 redirects (including Redirection plugin)
-  const cleanSlug = (s) => String(s || '').replace(/^\/+|\/+$/g, '');
-  const pagesById = new Map(pages.map((pg) => [pg.legacyWpId, pg]));
-  function resolvePagePath(pg) {
-    if (showOnFront === 'page' && pageOnFront && pg.legacyWpId === pageOnFront) return '/';
-    const segments = [];
-    const visited = new Set();
-    let cur = pg;
-    while (cur && !visited.has(cur.legacyWpId)) {
-      visited.add(cur.legacyWpId);
-      const seg = cleanSlug(cur.slug);
-      if (seg) segments.unshift(seg);
-      cur = cur.parentId ? pagesById.get(cur.parentId) : null;
-    }
-    return `/${segments.join('/')}`;
-  }
 
   const redirects = [];
   for (const pg of pages) {
     if (pg.status !== 'publish' || !cleanSlug(pg.slug)) continue;
-    const targetPath = resolvePagePath(pg);
+    const targetPath = pg.route;
     redirects.push({ from: `/?page_id=${pg.legacyWpId}`, to: targetPath, status: 301, source: 'wordpress-page' });
     redirects.push({ from: `/?p=${pg.legacyWpId}`, to: targetPath, status: 301, source: 'wordpress-page' });
   }
   for (const post of posts) {
     const slug = cleanSlug(post.slug);
-    if (post.status !== 'publish' || !slug) continue;
-    redirects.push({ from: `/?p=${post.legacyWpId}`, to: `/blog/${slug}`, status: 301, source: 'wordpress-post' });
+    if (post.status !== 'publish' || !slug || !post.route) continue;
+    redirects.push({ from: `/?p=${post.legacyWpId}`, to: post.route, status: 301, source: 'wordpress-post' });
   }
   for (const redir of tables.redirection_items || []) {
     if (redir.status !== 'enabled') continue;
@@ -1154,13 +1476,13 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     });
   }
 
-  // Generate routes.json automatically for motion-token-extractor & judge-parity
+  // Generate routes.json automatically for blueprint, motion-token-extractor & judge-parity
   const routeSet = new Set(['/']);
   for (const pg of pages.filter((x) => x.status === 'publish' && cleanSlug(x.slug))) {
-    routeSet.add(resolvePagePath(pg));
+    routeSet.add(pg.route);
   }
-  for (const post of posts.filter((x) => x.status === 'publish' && cleanSlug(x.slug)).slice(0, 10)) {
-    routeSet.add(`/blog/${cleanSlug(post.slug)}`);
+  for (const post of posts.filter((x) => x.status === 'publish' && cleanSlug(x.slug)).slice(0, 20)) {
+    if (post.route) routeSet.add(post.route);
   }
   if (woocommerce.detected) {
     routeSet.add('/shop');
@@ -1168,7 +1490,21 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
       routeSet.add(`/product/${cleanSlug(prod.slug)}`);
     }
   }
-  const routes = { generatedAt: new Date().toISOString(), routes: [...routeSet] };
+  const routes = {
+    generatedAt: new Date().toISOString(),
+    permalinkStructure: optionsMap.permalink_structure || null,
+    i18nPlugin,
+    defaultLang,
+    routes: [...routeSet]
+  };
+
+  const translations = scrubSecrets({
+    plugin: i18nPlugin,
+    defaultLang,
+    hideDefaultLang,
+    languages: detectedLanguages,
+    groups: resolvedTranslationGroups
+  });
 
   const countPublished = (arr) => arr.filter((x) => x.status === 'publish').length;
   const stats = {
@@ -1183,6 +1519,10 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
       cpts: cpts.length,
       media: media.length,
       referencedThumbnails: referencedThumbnails.size,
+      cssReferencedAssets: cssAssetMap.size,
+      customPageTemplates: customPageTemplates.length,
+      builderTemplates: builderTemplates.length,
+      translationGroups: resolvedTranslationGroups.length,
       users: users.length,
       forms: forms.length,
       comments: comments.length,
@@ -1223,6 +1563,7 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     media: scrubSecrets({
       total: media.length,
       referencedThumbnails: [...referencedThumbnails].sort(),
+      cssReferencedAssets: [...cssAssetMap.values()].sort((a, b) => a.assetPath.localeCompare(b.assetPath)),
       items: media
     }),
     users: safeUsers,
@@ -1233,18 +1574,20 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     seo: scrubSecrets(seo),
     redirects: scrubSecrets(redirects),
     routes,
+    translations,
     siteOptions,
     stats
   };
 }
 
 function parseArgs(argv) {
-  const args = { prefix: 'wp_', includePasswordHashes: false };
+  const args = { prefix: 'wp_', includePasswordHashes: false, cssDirs: [] };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--input' || a === '-i') { args.input = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--out' || a === '-o') { args.out = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--prefix' || a === '-p') { args.prefix = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--css-dir') { args.cssDirs.push(requireFlagValue(argv, i, a)); i += 1; }
     else if (a === '--include-password-hashes') { args.includePasswordHashes = true; }
     else if (a === '--help' || a === '-h') { args.help = true; }
     else { throw new Error(`Unknown flag: ${a}`); }
@@ -1259,7 +1602,7 @@ async function main() {
       'WPReplica WordPress/WooCommerce SQL Extractor (wpreplica-sql)',
       '',
       'Usage:',
-      '  wpreplica-sql --input <dump.sql|dump.sql.gz> --out <.wpreplica/manifests> [--prefix wp_] [--include-password-hashes]'
+      '  wpreplica-sql --input <dump.sql|dump.sql.gz> --out <.wpreplica/manifests> [--prefix wp_] [--css-dir <dir>] [--include-password-hashes]'
     ].join('\n'));
     process.exit(args.help ? 0 : 1);
   }
@@ -1271,7 +1614,8 @@ async function main() {
 
   const extracted = extractWordPressSql(sqlText, {
     prefix: args.prefix,
-    includePasswordHashes: args.includePasswordHashes
+    includePasswordHashes: args.includePasswordHashes,
+    cssDirs: args.cssDirs
   });
 
   fs.mkdirSync(args.out, { recursive: true });
@@ -1290,6 +1634,7 @@ async function main() {
     'seo.json': extracted.seo,
     'redirects.json': extracted.redirects,
     'routes.json': extracted.routes,
+    'translations.json': extracted.translations,
     'site-options.json': extracted.siteOptions,
     'extraction-stats.json': extracted.stats
   };

@@ -9,14 +9,14 @@ Every criterion below is **mandatory** for a `PASS` verdict. A single blocking f
 | **Non-Empty Audit** | `summary.checksExecuted` | `> 0` | Critical (Blocking) |
 | **Runtime Stability** | JS console errors & uncaught page exceptions | `0` | Critical (Blocking) |
 | **Asset Integrity** | Broken `<img>` (`naturalWidth === 0`), HTTP `>= 400`, or `requestfailed` | `0` | Critical (Blocking) |
-| **Visual Parity** | `pixelmatch` similarity vs Live WordPress (`desktop`, `tablet`, `mobile`) | `>= 95.0%` per route/viewport\* | High (Blocking) |
-| **Responsive Hygiene** | Horizontal overflow (`scrollWidth - innerWidth`) across all 3 viewports | `0px` | High (Blocking) |
-| **Typography Parity** | Primary computed `body` and `h1` font family match (Live vs Local) | Exact match | High (Blocking) |
+| **Visual Parity** | `pixelmatch` similarity vs Live WordPress (`desktop`, `tablet`, `mobile`, clamping live-only horizontal overflow to `vp.width`) | `>= 95.0%` per route/viewport\* | High (Blocking) |
+| **Responsive Hygiene** | Local horizontal overflow (`scrollWidth - innerWidth`) across all 3 viewports (live-site overflow logged as warning only) | `0px` | High (Blocking) |
+| **Typography Parity** | Primary computed `body` and `h1` font family match (Live vs Local, normalizing `next/font` hashes & verifying `document.fonts`) | Exact match | High (Blocking) |
 | **Animations & Motion** | Cataloged scroll/hover/slider animations active & zero in-viewport elements stuck at `opacity: 0` | `100%` verified | High (Blocking) |
-| **Functional E2E** | Auth login, Forms + local SMTP capture, Storefront cart/variations, `/admin` Product CRUD | `100%` scenarios pass | Critical (Blocking) |
-| **SEO & Redirects** *(Phase 6+)* | `<title>`, meta description, OG tags, canonical, `sitemap.xml`, 301 rules | `100%` present | High (Blocking) |
+| **Functional E2E** | Deterministic `--mode auth`, `--mode forms`, `--mode admin` (including runtime upload HTTP 200 fetchability), and Storefront flows | `100%` scenarios pass | Critical (Blocking) |
+| **SEO & Redirects** *(Phase 6+)* | Deterministic `--mode seo` (`<title>`, meta description, hreflang, `sitemap.xml`, `robots.txt`, 301 rules) | `100%` present | High (Blocking) |
 
-*\*Note on Dynamic Regions*: If a route contains live volatile elements (e.g., third-party cookie popups, real-time timestamps, live ad banners), the Judge may mask those exact selectors via `--mask-selectors` and document the masked selectors explicitly in the verdict report. Never mask core layout, hero, typography, or product regions.
+*\*Note on Dynamic Regions & Live-Site Defects*: Common cookie banners and preloaders are hard-dismissed automatically via `display: none !important` (disable with `--no-dismiss-overlays` or extend with `--mask-selectors`). When the original WordPress site has horizontal overflow (`liveWidth > vp.width`), `wpreplica-judge` clamps ONLY the live screenshot to `vp.width` and emits a `warnings[]` entry (`live-site-horizontal-overflow`). If any other proven live-site defect prevents `>= 95%` parity, document it explicitly with the user and record an audited exception via `wpreplica-state complete-phase --override-reason "..."`. Never mask core layout, hero, typography, or product regions.
 
 ## Canonical JSON Verdict Schema (`.wpreplica/reports/phase-<N>-verdict.json`)
 

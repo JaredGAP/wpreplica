@@ -34,3 +34,8 @@ Extract from `.wpreplica/manifests/woocommerce.json` (tables `wp_posts` (`produc
 ## Full Custom Admin Panel (Subphase 8B)
 
 Read [Admin Panel Functional Specification](./references/admin-panel-spec.md) for the exact modules, screens, Product Studio variation-matrix builder, drag-and-drop image uploader, and RBAC rules required before Judge Gate #5.
+
+### Mandatory Next.js Production Runtime Media Upload Rule
+In Next.js production (`next start`), static assets inside `public/` are indexed strictly at `next build` time—meaning any product image or downloadable file uploaded at runtime via `/admin` into `public/uploads/` returns **HTTP 404**!
+- **Required Implementation (Local Storage Mode)**: Write runtime uploads to a persistent directory (e.g., `storage/uploads/` or `public/uploads/`) and serve them via a dynamic API route handler (`/api/uploads/[...path]/route.ts`) enforcing canonical path-traversal guards (`path.resolve` + `path.relative` + symlink verification) and strict MIME allowlisting, OR upload directly to external object storage (Cloudflare R2, AWS S3, Supabase Storage).
+- Verified automatically by `wpreplica-judge --mode admin --upload-path /api/admin/upload`.

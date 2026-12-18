@@ -21,22 +21,29 @@ Consult the relevant skill before building UI, motion, storefront, or admin comp
 
 ## Core Engineering Directives
 
-### 1. Exact Design System Fidelity (Zero Generic Styling)
-- Read `.wpreplica/manifests/design-tokens.json` BEFORE writing a single CSS rule.
-- Configure the exact brand color tokens, `:root`/Elementor CSS variables, gradients, typography families (self-hosted or exact Google Fonts weights/subsets), full heading/body scale (`h1`–`h6`, `body`, `p`, `small`, `button`), line heights, letter spacing, container max-widths, border radii, shadows, and breakpoints (`mobile`, `tablet`, `desktop`).
-- Never substitute default framework styles when the source WordPress site has explicit visual styling.
+### 1. Mandatory "Inspect-Before-Code" & "Pixel-Diff Loop" Protocol
+- **HARD RULE**: NEVER write a single line of JSX, HTML, or CSS for a batch until you have **read/viewed** BOTH:
+  1. The live viewport-clamped reference screenshots: `.wpreplica/refs/<slug>-desktop.png`, `<slug>-tablet.png`, and `<slug>-mobile.png` (captured by `wpreplica-blueprint`).
+  2. The computed DOM geometry blueprint: `.wpreplica/manifests/blueprints/<slug>.json` (exact `boundingBox`, `padding`, `margin`, `gap`, `gridTemplateColumns`, `backgroundColor`/`backgroundImage`, explicit Header/Footer templates, shape dividers, typography, and post-lazy-load `currentSrc` images).
+- Honor the user's Phase 2 **Visual Fidelity Mode** decision in `.wpreplica/state.json`:
+  - **`1:1 Pixel-Exact Clone`**: Reproduce exact geometry, section heights, wave/shape dividers, overlapping cutouts, illustrations, breakpoints, absolute-positioned hotspots (`⊕` annotated diagrams, arrows, badges), slider/carousel slide order + initial active slide index, and embedded videos. Never "reinterpret" the layout into generic Tailwind cards.
+  - **`Modernized Faithful Redesign`**: Preserve brand identity, tokens, typography, and content structure while normalizing spacing and components cleanly.
+- **Exact Design System Fidelity**: Read `.wpreplica/manifests/design-tokens.json` before styling. Configure exact `:root`/Elementor CSS variables, fonts (in Next.js, `next/font/google` mangled names like `__Archivo_8b9e12` are normalized automatically by `wpreplica-judge` against `document.fonts`), full heading/body scale, radii, shadows, and container widths.
 
-### 2. Incremental Batch Cloning (Never All At Once)
+### 2. Incremental Batch & Template Archetype Cloning (Never All At Once)
 - Clone ONLY the pages/components assigned to the current Orchestrator batch (typically 2–3 pages per batch).
-- Reference the extracted page content/builder trees (`.wpreplica/manifests/pages.json`), active theme templates (`.wpreplica/source/theme/`), and media paths (`.wpreplica/manifests/media-manifest.json`).
+- **Template Archetype Grouping**: When a site has many pages sharing an identical template (e.g., 24 product/fruit detail pages or bilingual ES/EN mirrors), clone and 1:1-validate the single **archetype route** via `wpreplica-judge` first, then bind all remaining instances dynamically and verify data/image/translation parity across every instance.
+- Reference `.wpreplica/manifests/pages.json` (or `pages-live.json` if `wpreplica-rest-sync` ran), `translations.json`, active theme templates (`.wpreplica/source/theme/` including custom `page-*.php` templates), and `media-manifest.json` (`items`, `referencedThumbnails`, `cssReferencedAssets`).
+- **Avoid Hidden-Block Data Corruption**: Never extract repeated widget data (e.g., 12-month calendars or visual tables) via naive first-match `<img>` regex—Elementor duplicates hidden responsive blocks (`elementor-hidden-desktop` / `elementor-hidden-mobile`). Always read structured `_elementor_data` JSON (filtering hidden viewport flags) or the desktop visible DOM in `.wpreplica/manifests/blueprints/<slug>.json`.
 - Ensure every image renders from migrated media URLs with proper `alt` text, explicit aspect ratios/dimensions (zero CLS), and zero broken `404` links.
 
 ### 3. Complete Animation & Micro-Interaction Parity
-Read `.wpreplica/manifests/motion-telemetry.json` and faithfully reproduce EVERY cataloged animation using the user's chosen motion engine:
-- **CSS `@keyframes` & Hover Transitions**: Button fills, card lifts, image zoom-on-hover, underline reveals, icon shifts, marquee loops.
+Read `.wpreplica/manifests/motion-telemetry.json` AND `.wpreplica/manifests/blueprints/<slug>.json` (`interactiveWidgets` + `shapeDividers`) and faithfully reproduce EVERY cataloged animation and interactive widget using the user's chosen motion engine:
+- **CSS `@keyframes` & Hover Transitions**: Button fills, card lifts, image zoom-on-hover, underline reveals, icon shifts, marquee loops, active/hover header nav states.
 - **Scroll-Triggered Animations**: Replicate AOS, WOW.js, Elementor Motion Effects, GSAP ScrollTrigger, and Lenis/Locomotive Scroll entrances (fade-up, slide-in, stagger cascades, counter animations, parallax layers, sticky/shrinking transparent-to-solid headers).
-- **Interactive UI Primitives**: Sliders/carousels (Swiper/Slick/Owl -> Embla/Swiper with matching arrows, dots, autoplay, drag, responsive slidesPerView), mega-menus, mobile drawers, tabs, accordions, lightboxes, modals, sticky CTAs, cookie banners, and Lottie animations.
+- **Complex Interactive Primitives**: Sliders/carousels (Swiper/Slick/Owl -> Embla/Swiper preserving exact slide order, initial active slide index, arrows, dots, autoplay, drag, responsive `slidesPerView`), annotated diagrams with absolute-positioned clickable hotspots/arrows, organic wave/shape dividers, embedded `<video>`/`<iframe>` players, mega-menus, Polylang/WPML language switchers, mobile drawers, tabs, accordions, lightboxes, modals, and Lottie animations.
 - **Accessibility & Performance**: Honor `prefers-reduced-motion: reduce`, animate GPU-composited properties (`transform`, `opacity`), and guarantee elements never stay stuck at `opacity: 0`.
+- **Windows / SMB / Tailwind v4 Hygiene**: When using Tailwind v4 on Windows or mapped NAS/SMB drives, set explicit `base: process.cwd()` in `postcss.config.mjs` and explicit `@source` directives in `globals.css` so utility classes never compile empty.
 
 ### 4. Forms & Interactive Parity
 - Match exact field order, labels, placeholders, layout columns, multi-step progress bars (if any), conditional field visibility, loading spinners, inline field error states, and success messages/redirects.

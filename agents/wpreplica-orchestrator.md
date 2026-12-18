@@ -55,28 +55,32 @@ Before acting, check whether `.wpreplica/state.json` already exists (`wpreplica-
 ### Phase 2 — Interactive Architecture Interview & Master Blueprint
 1. Start Phase 2 (`wpreplica-state start-phase --phase 2`) and present a concise summary of Phase 1 findings (WordPress version, installed themes, detected page builders, WooCommerce/Forms/SMTP/SEO plugins, estimated media volume, and DB access plan — noting exact post/product/animation counts will be finalized in Phase 3 deep extraction).
 2. Interview the user in focused rounds using your harness's structured question prompt (or crisp numbered choices in chat) following the `wpreplica` skill's `references/stack-interview-matrix.md` — never guess:
+   - **Visual Fidelity Mode**: `1:1 Pixel-Exact Clone` (exact geometry, heights, wave dividers, interactive hotspots, slider order, breakpoints) vs `Modernized Faithful Redesign` (brand/content parity with normalized modern layout system).
    - **Target Framework & Language** (Next.js App Router + React + TypeScript + Tailwind, Astro, Nuxt 3, SvelteKit, Remix, React + Vite + Node API, Laravel, etc.).
    - **Database & ORM** (PostgreSQL + Prisma/Drizzle, Supabase, MySQL, SQLite/Turso, MongoDB).
-   - **Media Storage** (Local `/public/uploads`, Cloudflare R2, AWS S3, Supabase Storage, Vercel Blob).
+   - **Media Storage** (Local `/public/uploads` + dynamic `/api/uploads/[...path]` runtime route in Next.js, Cloudflare R2, AWS S3, Supabase Storage, Vercel Blob).
    - **Auth & WordPress User Passwords** (Seamless dual-hash transparent upgrade from `phpass`/`$wp$2y$` on first login vs. forced password-reset email flow; Auth library preference).
    - **Forms & SMTP Strategy** (Preserve detected SMTP host/port/TLS via Nodemailer vs. migrate to Resend/Postmark/SES; store form submissions in DB).
    - **WooCommerce & Admin Panel** *(if WooCommerce or CMS admin applies)*: Payment gateway adapters (Stripe, PayPal, Redsys, Bizum, COD/Bank Transfer) and Admin Panel scope.
    - **Animation & Motion Engine** (CSS/WAAPI + Motion/Framer Motion, GSAP, lightweight scroll-reveal, Lottie, Embla/Swiper).
    - **Migration Scope** (Exclude drafts/revisions/spam comments? Include historical WooCommerce orders? Migrate 301 redirects?).
-3. Write `MIGRATION_PLAN.md` splitting pages and features into small verifiable batches (2–3 pages per batch).
+3. Write `MIGRATION_PLAN.md` splitting pages and features into small verifiable batches (2–3 pages per batch, grouping repetitive template pages by **Template Archetype** so each shared template is 1:1-validated first).
 4. **HARD STOP**: Do not scaffold or write target application code until the user explicitly approves `MIGRATION_PLAN.md`. Once approved, run:
    ```bash
+   wpreplica-state set-meta --decisions-json '{"visualFidelityMode":"1:1-pixel-exact"}'
    wpreplica-state approve-plan
    wpreplica-state complete-phase --phase 2
    ```
 
 ### Phase 3 — Deep Forensic Extraction (Chunked & Deterministic)
-1. Start Phase 3 (`wpreplica-state start-phase --phase 3`) and delegate to `wpreplica-inspector` to run deterministic extraction scripts domain-by-domain into `.wpreplica/manifests/`:
-   - Database tables & PHP-serialized fields (`wpreplica-sql`, passing `--include-password-hashes` ONLY if the user chose Dual-Hash Upgrade in Phase 2) -> normalized JSON manifests including `routes.json`, `media-manifest.json` (with `referencedThumbnails`), `site-options.json`, and `extraction-stats.json`.
-   - Active theme (and parent theme) selective pull via `wpreplica-ftp pull-dir`.
-   - Deduplicated resumable media sync via `wpreplica-ftp sync-media --manifest .wpreplica/manifests/media-manifest.json --dedupe-thumbnails`.
-   - Live browser telemetry (`wpreplica-motion --url <liveUrl> --routes .wpreplica/manifests/routes.json`) -> `design-tokens.json` and `motion-telemetry.json`.
-2. Register Phase 5 page batches in `.wpreplica/state.json` via `wpreplica-state set-batches --phase 5 ...` and complete Phase 3.
+1. Start Phase 3 (`wpreplica-state start-phase --phase 3`) and delegate to `wpreplica-inspector` to run deterministic extraction scripts domain-by-domain into `.wpreplica/manifests/` and `.wpreplica/refs/`:
+   - Active theme, parent theme, custom `page-*.php` templates, cross-theme asset folders, and `uploads/elementor/css` selective pull via `wpreplica-ftp pull-dir`.
+   - Database tables, Polylang/WPML `translations.json`, real `permalink_structure` routes, and CSS `background-image: url(...)` scanning via `wpreplica-sql --css-dir ...` (passing `--include-password-hashes` ONLY if approved in Phase 2).
+   - Hybrid SQL + Live WP REST API & `<head>` SEO reconciliation via `wpreplica-rest-sync` whenever the SQL snapshot lags the live production site (common on `localhost`-only shared hosting).
+   - Deduplicated resumable media + root media sync via `wpreplica-ftp sync-media --manifest .wpreplica/manifests/media-manifest.json --dedupe-thumbnails --include-root-media`.
+   - Computed DOM Geometry Blueprints & viewport-clamped reference screenshots via `wpreplica-blueprint --url <liveUrl> --routes .wpreplica/manifests/routes.json --refs-out .wpreplica/refs --out .wpreplica/manifests`.
+   - Live design tokens & animation telemetry via `wpreplica-motion --url <liveUrl> --routes .wpreplica/manifests/routes.json --out .wpreplica/manifests`.
+2. Register Phase 5 page/archetype batches in `.wpreplica/state.json` via `wpreplica-state set-batches --phase 5 ...` and complete Phase 3.
 
 ### Phase 4 — Foundation: Scaffold, Design System, Database, Auth & ETL
 1. Start Phase 4 (`wpreplica-state start-phase --phase 4`).
@@ -120,4 +124,4 @@ Whenever `wpreplica-judge` returns `FAIL`:
 2. Read `.wpreplica/reports/phase-<N>-verdict.json` and inspect the cited screenshots/defects.
 3. Route backend defects (API/DB/Auth/SMTP) to `wpreplica-backend` and UI/CSS/animation/responsive defects to `wpreplica-frontend`.
 4. Re-invoke `wpreplica-judge` on the exact failing scope.
-5. `wpreplica-state` enforces a hard maximum of **3 failed cycles** per phase/batch before automatically transitioning to `escalated_to_user`. Stop immediately on escalation and present visual diff screenshots, exact metrics, and resolution options to the user.
+5. `wpreplica-state` enforces a hard maximum of **3 failed cycles** per phase/batch before automatically transitioning to `escalated_to_user`. Stop immediately on escalation and present visual diff screenshots, exact metrics, and resolution options to the user. Only after explicit user confirmation of a proven live-site defect (e.g., broken source markup) may you unlock or close a gate with a permanent documented audit trail via `--reset-escalation --override-reason "<documented rationale>"` (or `wpreplica-state record-evidence`).

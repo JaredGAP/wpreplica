@@ -15,6 +15,7 @@ import {
   registerPhaseBatches,
   updateBatchVerdict,
   recordJudgeVerdict,
+  recordPhaseEvidence,
   completePhase
 } from './lib/state-store.mjs';
 
@@ -40,6 +41,10 @@ function parseArgs(argv) {
     else if (a === '--batches-json') { args.batchesJson = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--capabilities-json') { args.capabilitiesJson = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--decisions-json') { args.decisionsJson = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--label') { args.label = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--note') { args.note = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--metrics-json') { args.metricsJson = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--override-reason') { args.overrideReason = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--reset-escalation') { args.resetAfterUserResolution = true; }
     else if (a === '--force') { args.force = true; }
     else if (a === '--help' || a === '-h') { args.help = true; }
@@ -76,10 +81,11 @@ function main() {
       '  status         [--state .wpreplica/state.json]',
       '  set-meta       [--capabilities-json \'{...}\'] [--decisions-json \'{...}\']',
       '  approve-plan   [--state .wpreplica/state.json]',
-      '  start-phase    --phase <0-9> [--reset-escalation]',
-      '  set-batches    --phase <0-9> --batches-json \'[{"id":"batch-1","routes":["/"]}]\'',
-      '  record-verdict --phase <4-9> --verdict <PASS|FAIL> --report <path> [--batch <id>] [--reset-escalation]',
-      '  complete-phase --phase <0-9> [--workspace <dir>] [--state .wpreplica/state.json]'
+      '  start-phase     --phase <0-9> [--reset-escalation] [--override-reason "<reason>"]',
+      '  set-batches     --phase <0-9> --batches-json \'[{"id":"batch-1","routes":["/"]}]\'',
+      '  record-evidence --phase <0-9> --label <name> [--report <path>] [--note "<text>"] [--metrics-json \'{...}\']',
+      '  record-verdict  --phase <4-9> --verdict <PASS|FAIL> --report <path> [--batch <id>] [--reset-escalation] [--override-reason "<reason>"]',
+      '  complete-phase  --phase <0-9> [--workspace <dir>] [--override-reason "<documented live-site defect rationale>"] [--state .wpreplica/state.json]'
     ].join('\n'));
     process.exit(0);
   }
@@ -135,9 +141,25 @@ function main() {
   }
 
   if (args.command === 'start-phase') {
-    startPhase(state, args.phase, { resetAfterUserResolution: args.resetAfterUserResolution });
+    startPhase(state, args.phase, {
+      resetAfterUserResolution: args.resetAfterUserResolution,
+      overrideReason: args.overrideReason || null
+    });
     saveState(statePath, state);
     console.log(JSON.stringify({ currentPhase: state.currentPhase, status: state.phases[String(state.currentPhase)].status }, null, 2));
+    return;
+  }
+
+  if (args.command === 'record-evidence') {
+    const metrics = args.metricsJson ? parseJsonArg(args.metricsJson, '--metrics-json') : null;
+    recordPhaseEvidence(state, args.phase, {
+      label: args.label,
+      reportPath: args.reportPath || null,
+      note: args.note || null,
+      metrics
+    });
+    saveState(statePath, state);
+    console.log(JSON.stringify({ phase: Number(args.phase), recordedEvidence: args.label }, null, 2));
     return;
   }
 
@@ -160,7 +182,8 @@ function main() {
       recordJudgeVerdict(state, args.phase, {
         verdict: args.verdict,
         reportPath: args.reportPath,
-        resetAfterUserResolution: args.resetAfterUserResolution
+        resetAfterUserResolution: args.resetAfterUserResolution,
+        overrideReason: args.overrideReason || null
       });
     }
     saveState(statePath, state);
@@ -169,9 +192,9 @@ function main() {
   }
 
   if (args.command === 'complete-phase') {
-    completePhase(state, args.phase, { workspaceRoot });
+    completePhase(state, args.phase, { workspaceRoot, overrideReason: args.overrideReason ?? null });
     saveState(statePath, state);
-    console.log(JSON.stringify({ phase: Number(args.phase), status: 'done', overallStatus: state.status }, null, 2));
+    console.log(JSON.stringify({ phase: Number(args.phase), status: 'done', overridden: Boolean(args.overrideReason), overallStatus: state.status }, null, 2));
     return;
   }
 

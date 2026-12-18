@@ -26,7 +26,8 @@ const BIDI_OVERRIDE_CHARS = /[\u202A-\u202E\u2066-\u2069\u200E\u200F]/;
 
 const PLUGIN_SIGNATURES = {
   pageBuilders: [
-    'elementor', 'elementor-pro', 'divi-builder', 'js_composer',
+    'elementor', 'elementor-pro', 'elementskit-lite', 'elementskit',
+    'divi-builder', 'js_composer', 'waspthemes-yellow-pencil', 'yellow-pencil-visual-theme-customizer',
     'beaver-builder-lite-version', 'bb-plugin', 'oxygen', 'breakdance',
     'brizy', 'siteorigin-panels', 'kadence-blocks', 'generateblocks', 'spectra'
   ],
@@ -74,6 +75,36 @@ const BACKUP_SCAN_PATHS = [
   'wp-content/backups',
   'wp-content/ai1wm-backups'
 ];
+
+const ROOT_MEDIA_EXT_REGEX = /\.(?:mp4|webm|mov|m4v|pdf|svg|webp|png|jpe?g|gif|avif|woff2?)$/i;
+
+/**
+ * Extracts hardcoded media & cross-theme asset references from custom PHP page templates
+ * (e.g. `page-about.php` loading assets from `wp-content/themes/<other-theme>/assets/`
+ * or root-level `/video.mp4` / `/brochure.pdf`).
+ */
+export function extractPhpTemplateAssetRefs(phpText) {
+  const text = String(phpText || '');
+  const themeRefs = new Set();
+  const uploadRefs = new Set();
+  const rootMediaRefs = new Set();
+
+  for (const m of text.matchAll(/wp-content\/themes\/([A-Za-z0-9_./-]+\.(?:png|jpe?g|webp|gif|svg|avif|mp4|webm|pdf|css|woff2?))/gi)) {
+    themeRefs.add(`wp-content/themes/${m[1]}`);
+  }
+  for (const m of text.matchAll(/wp-content\/uploads\/([A-Za-z0-9_./-]+\.(?:png|jpe?g|webp|gif|svg|avif|mp4|webm|pdf|css))/gi)) {
+    uploadRefs.add(`wp-content/uploads/${m[1]}`);
+  }
+  for (const m of text.matchAll(/(?:src|href|poster)\s*=\s*['"](?:https?:\/\/[^/'"]+)?\/([^/'"]+\.(?:mp4|webm|mov|pdf|svg))['"]/gi)) {
+    rootMediaRefs.add(m[1]);
+  }
+
+  return {
+    themeAssets: [...themeRefs].sort(),
+    uploadAssets: [...uploadRefs].sort(),
+    rootMediaFiles: [...rootMediaRefs].sort()
+  };
+}
 
 /**
  * Validates that a remote entry name maps strictly inside `baseDir` without
@@ -418,15 +449,22 @@ async function cmdTriage(client, root) {
     wpVersion = null;
   }
 
-  // Installed themes (style.css header only — note: active theme is confirmed via wp_options in Phase 3 SQL)
+  // Installed themes (style.css header + custom PHP page templates `page-*.php` / `template-*.php`)
   const themeEntries = (await safeList(client, joinRemote(root, 'wp-content/themes'))) || [];
   const themes = [];
+  const customPageTemplates = [];
   for (const entry of themeEntries.filter((e) => e.isDirectory && !e.isSymbolicLink && !e.name.startsWith('.'))) {
     try {
       const css = await client.readText(joinRemote(root, 'wp-content/themes', entry.name, 'style.css'));
       themes.push(parseThemeStyleHeader(css, entry.name));
     } catch {
       themes.push({ slug: entry.name, name: entry.name, version: null, template: null });
+    }
+    const themeRootFiles = (await safeList(client, joinRemote(root, 'wp-content/themes', entry.name))) || [];
+    for (const tf of themeRootFiles) {
+      if (!tf.isDirectory && !tf.isSymbolicLink && /^(?:page-|template-).+\.php$/i.test(tf.name)) {
+        customPageTemplates.push(`wp-content/themes/${entry.name}/${tf.name}`);
+      }
     }
   }
 
@@ -441,11 +479,15 @@ async function cmdTriage(client, root) {
     .map((e) => e.name);
   const plugins = classifyWordPressPlugins(pluginSlugs, themes.map((t) => t.slug));
 
-  // Backup candidates (read-only listing)
+  // Root-level media files (e.g. `/httpdocs/*.mp4`, `*.pdf`) & backup candidates (read-only listing)
   const backupCandidates = [];
+  const rootMediaFiles = [];
   for (const e of rootEntries) {
     if (!e.isDirectory && !e.isSymbolicLink && /\.(sql|sql\.gz|wpress|zip|tar\.gz)$/i.test(e.name)) {
       backupCandidates.push({ path: e.name, sizeBytes: e.size });
+    }
+    if (!e.isDirectory && !e.isSymbolicLink && ROOT_MEDIA_EXT_REGEX.test(e.name)) {
+      rootMediaFiles.push({ path: e.name, sizeBytes: e.size });
     }
   }
   for (const rel of BACKUP_SCAN_PATHS) {
@@ -488,13 +530,19 @@ async function cmdTriage(client, root) {
     }
   }
 
+  const elementorCssDir = await safeList(client, joinRemote(root, 'wp-content/uploads/elementor/css'));
+  const hasElementorCss = Array.isArray(elementorCssDir) && elementorCssDir.some((e) => /\.css$/i.test(e.name));
+
   return scrubSecrets({
     inspectedAt: new Date().toISOString(),
     mode: 'READ_ONLY_TRIAGE',
     remoteRoot: root,
     wordpressVersion: wpVersion,
     rootEntries: rootNames.sort(),
+    rootMediaFiles,
     installedThemes: themes,
+    customPageTemplates: customPageTemplates.sort(),
+    hasElementorCss,
     muPlugins,
     plugins,
     uploadsEstimate: {
@@ -554,7 +602,7 @@ async function pullDirRecursive(client, remoteDir, localDir, { dedupeThumbnails 
 
 function parseArgs(argv) {
   const command = argv[2];
-  const args = { command, dedupeThumbnails: false, envExplicit: false };
+  const args = { command, dedupeThumbnails: false, includeRootMedia: false, envExplicit: false };
   for (let i = 3; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--env') { args.env = requireFlagValue(argv, i, a); args.envExplicit = true; i += 1; }
@@ -563,6 +611,7 @@ function parseArgs(argv) {
     else if (a === '--dest') { args.dest = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--manifest') { args.manifest = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--dedupe-thumbnails') { args.dedupeThumbnails = true; }
+    else if (a === '--include-root-media') { args.includeRootMedia = true; }
     else if (a === '--help' || a === '-h') { args.help = true; }
     else { throw new Error(`Unknown flag: ${a}`); }
   }
@@ -580,7 +629,7 @@ async function main() {
       '  triage     --env .wpreplica/.env.local --out .wpreplica/manifests/triage-summary.json',
       '  read-file  --env .wpreplica/.env.local --remote wp-config.php --out .wpreplica/tmp/wp-config.php',
       '  pull-dir   --env .wpreplica/.env.local --remote wp-content/themes/<slug> --dest .wpreplica/source/theme/<slug>',
-      '  sync-media --env .wpreplica/.env.local --dest .wpreplica/source/uploads [--manifest media-manifest.json] [--dedupe-thumbnails]'
+      '  sync-media --env .wpreplica/.env.local --dest .wpreplica/source/uploads [--manifest media-manifest.json] [--dedupe-thumbnails] [--include-root-media]'
     ].join('\n'));
     process.exit(0);
   }
@@ -618,16 +667,38 @@ async function main() {
           keepSet.add(clean);
           try { keepSet.add(decodeURIComponent(clean)); } catch { /* ignore invalid URI sequence */ }
         }
+        for (const entry of (m.cssReferencedAssets || [])) {
+          const rel = entry?.uploadRelativePath;
+          if (!rel) continue;
+          const clean = String(rel).replace(/\\/g, '/').replace(/^\/+/, '');
+          keepSet.add(clean);
+          try { keepSet.add(decodeURIComponent(clean)); } catch { /* ignore invalid URI sequence */ }
+        }
       }
       const uploadsRemote = joinRemote(root, 'wp-content/uploads');
-      const stats = { downloaded: 0, resumedExisting: 0, skippedThumbnails: 0, skippedSymlinks: 0, bytes: 0 };
+      const stats = { downloaded: 0, resumedExisting: 0, skippedThumbnails: 0, skippedSymlinks: 0, rootMediaDownloaded: 0, bytes: 0 };
       await pullDirRecursive(client, uploadsRemote, args.dest, {
         dedupeThumbnails: args.dedupeThumbnails,
         keepSet,
         uploadsBase: uploadsRemote,
         stats
       });
-      result = { dest: args.dest, dedupeThumbnails: args.dedupeThumbnails, stats };
+      if (args.includeRootMedia) {
+        const rootEntries = (await safeList(client, root)) || [];
+        const rootDest = path.join(args.dest, '_root-media');
+        for (const item of rootEntries) {
+          if (item.isDirectory || item.isSymbolicLink || !ROOT_MEDIA_EXT_REGEX.test(item.name)) continue;
+          const localPath = resolveSafeLocalPath(rootDest, item.name);
+          if (fs.existsSync(localPath) && fs.statSync(localPath).size === item.size && item.size > 0) {
+            stats.resumedExisting += 1;
+            continue;
+          }
+          await client.downloadToFile(joinRemote(root, item.name), localPath);
+          stats.rootMediaDownloaded += 1;
+          stats.bytes += item.size;
+        }
+      }
+      result = { dest: args.dest, dedupeThumbnails: args.dedupeThumbnails, includeRootMedia: args.includeRootMedia, stats };
     } else {
       throw new Error(`Unknown command "${args.command}". Only read-only commands are permitted.`);
     }

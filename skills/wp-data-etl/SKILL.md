@@ -11,23 +11,32 @@ description: >-
 
 Use this skill to turn legacy WordPress tables (`wp_posts`, `wp_postmeta`, `wp_users`, `wp_usermeta`, `wp_terms`, `wp_term_taxonomy`, `wp_term_relationships`, `wp_comments`, `wp_options`, `wc_*`) into clean, typed modern schemas without losing a single URL, taxonomy, attachment, or user account.
 
-## Phase 3 — Deterministic SQL Extraction
+## Phase 3 — Deterministic SQL Extraction & Hybrid Live REST Sync
 
-Never read a raw `.sql` file directly into context. Run:
+Never read a raw `.sql` file directly into context. First pull active theme + `uploads/elementor/css` (and Yellow Pencil CSS if present) so CSS `background-image: url(...)` assets are scanned automatically, then run:
 ```bash
 wpreplica-sql \
   --input .wpreplica/dumps/source.sql \
   --prefix wp_ \
+  --css-dir .wpreplica/source/elementor-css \
+  --css-dir .wpreplica/source/theme/<stylesheet> \
   --out .wpreplica/manifests
 ```
-*(Pass `--include-password-hashes` ONLY when the user approved Seamless Dual-Hash Password Upgrade in Phase 2, keeping `.wpreplica/manifests/users.json` strictly gitignored.)*
+*(Pass `--include-password-hashes` ONLY when the user approved Seamless Dual-Hash Password Upgrade in Phase 2, keeping `.wpreplica/manifests/users.json` strictly gitignored with `0o600` permissions.)*
 
-This parses SQL `INSERT` / `INSERT IGNORE` / `REPLACE` batches and `CREATE TABLE` definitions, deserializes PHP values (`a:...`, `s:...`, `O:...`, `E:...`) via `scripts/lib/php-unserialize.mjs`, scrubs credentials via `scripts/lib/secret-scrubber.mjs`, and writes normalized JSON files:
-- `pages.json`, `posts.json`, `cpts.json`, `taxonomies.json`, `menus.json`, `comments.json`
-- `media-manifest.json` (attachment IDs, file paths, MIME types, alt texts, captions, AND `referencedThumbnails`)
-- `users.json` (roles, billing/shipping metadata, `passwordAlgo` markers)
-- `forms.json`, `smtp.json`, `woocommerce.json`, `seo.json`, `redirects.json`, `routes.json`, `site-options.json`
-- `extraction-stats.json` (exact source published/total counts used by Judge Gate #1)
+**Stale SQL Dump on `localhost`-Only Shared Hosting? Run Hybrid REST Reconciliation:**
+```bash
+wpreplica-rest-sync \
+  --url https://example.com \
+  --sql-manifests .wpreplica/manifests \
+  --out .wpreplica/manifests
+```
+This keeps private SQL-only data (`users.json`, `forms.json`, `smtp.json`, `redirects.json`, `comments.json`, `site-options.json`) untouched while reconciling newer published content from `/wp-json/wp/v2/{pages,posts,categories,tags,media}` and extracting live HTML `<head>` metadata (`<title>`, `meta description`, `canonical`, `hreflang`, JSON-LD) into `pages-live.json`, `posts-live.json`, `seo-head-live.json`, `routes-live.json`, and `rest-sync-report.json`.
+
+Consult [Exact Manifest JSON Schemas](./references/manifest-schemas.md) before writing ETL code so every key matches verbatim (`media-manifest.json`: `attachedFile`, `metadata.file`, `cssReferencedAssets`; `redirects.json`: `from`, `to`, `status`; `users.json`: `legacyPasswordHash`; `translations.json`: Polylang/WPML ES↔EN pairs; `pages.json`: `usesCustomPhpTemplate`, `hasEmptyPostContent`; `posts.json`: true `permalink_structure` route).
+
+- **Custom PHP Page Templates (`page-*.php`)**: When `pages.json` flags `usesCustomPhpTemplate: true` and `hasEmptyPostContent: true`, inspect the pulled PHP template file directly and migrate any hardcoded assets (including cross-theme `wp-content/themes/<other-theme>/assets/` and root `/*.mp4` / `*.pdf` files).
+- **Repeated Builder Widgets (e.g., 12-Month Calendars / Visual Tables)**: Never scrape repeated widgets with naive first-match `<img>` regex—Elementor duplicates hidden desktop/mobile blocks (`elementor-hidden-desktop` / `elementor-hidden-mobile`) that corrupt item order. Extract from `_elementor_data` JSON (filtering hidden viewport flags) or from computed visible desktop DOM in `blueprints/<slug>.json`.
 
 ## Phase 4 — Clean Target Schema Design Rules
 
@@ -36,14 +45,22 @@ This parses SQL `INSERT` / `INSERT IGNORE` / `REPLACE` batches and `CREATE TABLE
 3. **Structured Custom Fields**: Map ACF / Elementor / custom plugin metadata into typed columns where universal, and a structured `metaJson` (`JSONB`) column for flexible page-specific fields.
 4. **URL & Slug Preservation**: Keep original `slug` and `path` values identically. Record legacy permalink patterns (e.g., `/2024/05/news-title/`, `/?p=123`) in `RedirectRule` (HTTP `301`) whenever routes change.
 
-## Media URL Rewriting Rules
+## Media URL Rewriting & Next.js Production Upload Rules
 
 Run a deterministic rewrite pass during ETL across:
 - `post_content` / `page_content` HTML (`src`, `srcset`, `href`, inline `background-image: url(...)`)
-- Elementor / Gutenberg / ACF JSON nodes
-- Featured images, category thumbnails, product galleries, and variation images
+- Elementor / Gutenberg / ACF JSON nodes and `cssReferencedAssets`
+- Featured images, category thumbnails, product galleries, variation images, cross-theme assets (`wp-content/themes/<other-theme>/assets/`), and root-level media (`/*.mp4`, `*.pdf`)
 
-Rewrite all variants (`https://domain.com/wp-content/uploads/...`, `http://domain.com/wp-content/uploads/...`, `//domain.com/wp-content/uploads/...`, and relative `/wp-content/uploads/...`) to the target media base path (e.g., `/uploads/...` or the configured R2/S3/Supabase public CDN URL).
+Rewrite all variants (`https://domain.com/wp-content/uploads/...`, `http://domain.com/wp-content/uploads/...`, `//domain.com/wp-content/uploads/...`, and relative `/wp-content/uploads/...`) to the target media base path (e.g., `/uploads/...`, `/api/uploads/...`, or the configured R2/S3/Supabase public CDN URL).
+
+### Mandatory Next.js Production Trap: Runtime Media Uploads Under `next start`
+Next.js indexes static files in `public/` **only at build time (`next build`)**. Any image or PDF uploaded at runtime from `/admin` into `public/uploads/` returns **HTTP 404** in production (`next start`)!
+- **Required Pattern (Local Filesystem Mode)**: Store runtime uploads in a dedicated writable directory (e.g., `storage/uploads/` or `public/uploads/`) AND serve them through a dynamic Route Handler `/api/uploads/[...path]/route.ts` with:
+  1. Canonical path-traversal containment (`path.resolve` + `path.relative` prefix check + symlink check).
+  2. Strict MIME/extension allowlist + `Content-Type` header + `Cache-Control: public, max-age=31536000, immutable`.
+  3. Or upload directly to external object storage (Cloudflare R2, AWS S3, Supabase Storage, Vercel Blob).
+- `wpreplica-judge --mode admin --upload-path /api/admin/upload` explicitly verifies that runtime-uploaded files return **HTTP 200** with non-empty bytes!
 
 ## User & Password Migration
 

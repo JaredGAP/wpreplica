@@ -127,7 +127,7 @@ export function saveState(statePath, state) {
   return next;
 }
 
-export function startPhase(state, phaseNum, { resetAfterUserResolution = false } = {}) {
+export function startPhase(state, phaseNum, { resetAfterUserResolution = false, overrideReason = null } = {}) {
   const { num, phase } = getPhaseObject(state, phaseNum);
   if (num >= 3 && !state.planApproved) {
     throw new Error(`Cannot start Phase ${num} (${PHASE_NAMES[num]}) before user approves MIGRATION_PLAN.md (planApproved must be true).`);
@@ -137,12 +137,36 @@ export function startPhase(state, phaseNum, { resetAfterUserResolution = false }
   }
   if (resetAfterUserResolution && phase.status === 'escalated_to_user') {
     phase.judgeCycles = 0;
+    if (overrideReason) {
+      if (!Array.isArray(phase.escalationHistory)) phase.escalationHistory = [];
+      phase.escalationHistory.push({
+        action: 'start-phase-reset',
+        reason: String(overrideReason).trim(),
+        timestamp: new Date().toISOString()
+      });
+    }
   }
   state.currentPhase = num;
   phase.status = 'in_progress';
   if (state.status !== 'completed') {
     state.status = 'in_progress';
   }
+  return state;
+}
+
+export function recordPhaseEvidence(state, phaseNum, { label, reportPath = null, note = null, metrics = null } = {}) {
+  const { phase } = getPhaseObject(state, phaseNum);
+  if (!label || typeof label !== 'string' || !label.trim()) {
+    throw new Error('recordPhaseEvidence requires a non-empty label');
+  }
+  if (!Array.isArray(phase.evidence)) phase.evidence = [];
+  phase.evidence.push({
+    label: label.trim(),
+    reportPath: reportPath || null,
+    note: note || null,
+    metrics: metrics && typeof metrics === 'object' ? metrics : undefined,
+    recordedAt: new Date().toISOString()
+  });
   return state;
 }
 
@@ -210,7 +234,7 @@ export function updateBatchVerdict(state, phaseNum, batchId, { verdict, reportPa
   return state;
 }
 
-export function recordJudgeVerdict(state, phaseNum, { verdict, reportPath, resetAfterUserResolution = false }) {
+export function recordJudgeVerdict(state, phaseNum, { verdict, reportPath, resetAfterUserResolution = false, overrideReason = null }) {
   const { num, phase } = getPhaseObject(state, phaseNum);
   if (verdict !== 'PASS' && verdict !== 'FAIL') {
     throw new Error(`Judge verdict must be "PASS" or "FAIL", got "${verdict}"`);
@@ -222,6 +246,14 @@ export function recordJudgeVerdict(state, phaseNum, { verdict, reportPath, reset
     phase.judgeCycles = 0;
     phase.status = 'in_progress';
     state.status = 'in_progress';
+    if (overrideReason) {
+      if (!Array.isArray(phase.escalationHistory)) phase.escalationHistory = [];
+      phase.escalationHistory.push({
+        action: 'verdict-reset',
+        reason: String(overrideReason).trim(),
+        timestamp: new Date().toISOString()
+      });
+    }
   }
 
   phase.judgeCycles = (phase.judgeCycles || 0) + 1;
@@ -237,16 +269,22 @@ export function recordJudgeVerdict(state, phaseNum, { verdict, reportPath, reset
   return state;
 }
 
-export function completePhase(state, phaseNum, { workspaceRoot = process.cwd() } = {}) {
+export function completePhase(state, phaseNum, { workspaceRoot = process.cwd(), overrideReason = null } = {}) {
   const { num, phase } = getPhaseObject(state, phaseNum);
 
   if (num >= 3 && !state.planApproved) {
     throw new Error(`Phase ${num} (${phase.name}) cannot be completed before planApproved === true.`);
   }
 
+  const hasOverride = overrideReason !== null && overrideReason !== undefined;
+  const cleanOverrideReason = hasOverride ? String(overrideReason).trim() : '';
+  if (hasOverride && cleanOverrideReason.length < 10) {
+    throw new Error('overrideReason must be at least 10 characters explaining the verified user-approved rationale.');
+  }
+
   if (num >= 4) {
-    // Enforce all registered batches are complete before closing phase
-    if (Array.isArray(phase.batches) && phase.batches.length > 0) {
+    // Enforce all registered batches are complete before closing phase (unless documented override applies)
+    if (!hasOverride && Array.isArray(phase.batches) && phase.batches.length > 0) {
       const incomplete = phase.batches.filter((b) => b.status !== 'done' || b.judgeVerdict !== 'PASS');
       if (incomplete.length > 0) {
         throw new Error(
@@ -255,7 +293,7 @@ export function completePhase(state, phaseNum, { workspaceRoot = process.cwd() }
       }
     }
 
-    if (phase.judgeVerdict !== 'PASS') {
+    if (!hasOverride && phase.judgeVerdict !== 'PASS') {
       throw new Error(`Phase ${num} (${phase.name}) is gated by wpreplica-judge and cannot be marked done without verdict "PASS".`);
     }
     if (!phase.verdictReport) {
@@ -271,16 +309,24 @@ export function completePhase(state, phaseNum, { workspaceRoot = process.cwd() }
     if (!parsedReport || typeof parsedReport !== 'object') {
       throw new Error(`Verdict report ${resolvedReport} must contain a JSON object.`);
     }
-    if (parsedReport.verdict !== 'PASS') {
+    if (!hasOverride && parsedReport.verdict !== 'PASS') {
       throw new Error(`Verdict report ${resolvedReport} does not contain verdict === "PASS".`);
     }
-    // Unconditionally require matching phase and checksExecuted > 0
+    // Unconditionally require matching phase and checksExecuted > 0 (even with override, Judge must have run!)
     if (parsedReport.phase === undefined || parsedReport.phase === null || Number(parsedReport.phase) !== num) {
       throw new Error(`Verdict report ${resolvedReport} must declare phase === ${num} (got ${JSON.stringify(parsedReport.phase)}).`);
     }
     const checks = parsedReport.summary?.checksExecuted;
     if (typeof checks !== 'number' || !Number.isFinite(checks) || checks <= 0) {
       throw new Error(`Verdict report ${resolvedReport} must declare summary.checksExecuted > 0 (got ${JSON.stringify(checks)}).`);
+    }
+
+    if (hasOverride) {
+      phase.override = {
+        reason: cleanOverrideReason,
+        originalVerdict: parsedReport.verdict,
+        overriddenAt: new Date().toISOString()
+      };
     }
   }
 

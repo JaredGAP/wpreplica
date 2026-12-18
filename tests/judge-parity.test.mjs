@@ -1,7 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { PNG } from 'pngjs';
-import { comparePngBuffers, evaluateParityRubric, slugifyRoute } from '../scripts/judge-parity.mjs';
+import {
+  comparePngBuffers,
+  evaluateParityRubric,
+  normalizeFontToken,
+  normalizePrimaryFont,
+  runAdminMode,
+  runAuthMode,
+  runFormsMode,
+  runSeoMode,
+  slugifyRoute
+} from '../scripts/judge-parity.mjs';
 
 function makeSolidPng(width, height, [r, g, b, a = 255]) {
   const png = new PNG({ width, height });
@@ -12,6 +26,24 @@ function makeSolidPng(width, height, [r, g, b, a = 255]) {
     png.data[i + 3] = a;
   }
   return PNG.sync.write(png);
+}
+
+function startMockServer(handler) {
+  return new Promise((resolve) => {
+    const server = http.createServer(handler);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({ server, baseUrl: `http://127.0.0.1:${port}` });
+    });
+  });
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+  });
 }
 
 test('comparePngBuffers computes exact overlap diff on white, solid magenta, and differing width+height with zero sentinel collisions', () => {
@@ -35,17 +67,101 @@ test('comparePngBuffers computes exact overlap diff on white, solid magenta, and
   assert.equal(cmpBoth.similarityPercent, 25);
 });
 
+test('comparePngBuffers clamps live-site horizontal overflow to viewport width while still penalizing local overflow', () => {
+  // Simulates live WordPress Elementor footer overflowing 1440px viewport by +176px (1616px) vs clean 1440px local clone
+  const liveOverflow = makeSolidPng(1616, 40, [240, 245, 250]);
+  const localClean = makeSolidPng(1440, 40, [240, 245, 250]);
+
+  const cmp = comparePngBuffers(liveOverflow, localClean, { clipLiveWidth: 1440 });
+  assert.equal(cmp.similarityPercent, 100);
+  assert.equal(cmp.liveCroppedOverflowPx, 176);
+  assert.equal(cmp.widthDeltaPx, 0);
+
+  // Local overflow MUST NEVER be cropped — penalizes similarity strictly!
+  const liveClean = makeSolidPng(1440, 40, [240, 245, 250]);
+  const localOverflow = makeSolidPng(1616, 40, [240, 245, 250]);
+  const cmpLocalBad = comparePngBuffers(liveClean, localOverflow, { clipLiveWidth: 1440 });
+  assert.equal(cmpLocalBad.liveCroppedOverflowPx, 0);
+  assert.ok(cmpLocalBad.similarityPercent < 90);
+
+  // Rubric MUST PASS clean local clone with live-site overflow and record a non-blocking warning
+  const verdict = evaluateParityRubric([
+    {
+      route: '/',
+      viewport: 'desktop',
+      similarityPercent: cmp.similarityPercent,
+      heightDeltaPx: 0,
+      liveSiteHorizontalOverflowPx: 176,
+      liveAudit: { horizontalOverflowPx: 176, fonts: { bodyFont: 'Archivo, sans-serif', h1Font: 'Archivo, sans-serif' } },
+      localAudit: {
+        horizontalOverflowPx: 0,
+        fonts: { bodyFont: '"__Archivo_8b9e12", sans-serif', h1Font: '"__Archivo_8b9e12", sans-serif', loadedFonts: ['__Archivo_8b9e12'] },
+        consoleErrors: [],
+        pageErrors: [],
+        brokenImages: [],
+        httpFailures: [],
+        failedRequests: [],
+        stuckInvisibleCount: 0
+      }
+    }
+  ], { minSimilarity: 95, phase: 5 });
+
+  assert.equal(verdict.verdict, 'PASS');
+  assert.equal(verdict.warnings.length, 1);
+  assert.equal(verdict.warnings[0].type, 'live-site-horizontal-overflow');
+  assert.equal(verdict.summary.maxLiveSiteHorizontalOverflowPx, 176);
+});
+
+test('next/font generated font names normalize cleanly while real font drift and unloaded fonts still FAIL', () => {
+  assert.equal(normalizeFontToken('"__Archivo_8b9e12"'), 'archivo');
+  assert.equal(normalizeFontToken('"__Open_Sans_Fallback_a1b2c3"'), 'open sans');
+  assert.equal(normalizePrimaryFont('"__Plus_Jakarta_Sans_9a8b7c", sans-serif'), 'plus jakarta sans');
+  assert.equal(normalizePrimaryFont("'Archivo', sans-serif"), 'archivo');
+
+  // Matching via next/font + loadedFonts -> PASS
+  const passVerdict = evaluateParityRubric([
+    {
+      route: '/',
+      viewport: 'desktop',
+      similarityPercent: 98.5,
+      liveAudit: { fonts: { bodyFont: '"Open Sans", sans-serif', h1Font: 'Archivo, sans-serif', loadedFonts: ['Open Sans', 'Archivo'] } },
+      localAudit: {
+        fonts: {
+          bodyFont: '"__Open_Sans_12ab34", "__Open_Sans_Fallback_12ab34", sans-serif',
+          h1Font: '"__Archivo_8b9e12", sans-serif',
+          loadedFonts: ['__Open_Sans_12ab34', '__Archivo_8b9e12']
+        },
+        horizontalOverflowPx: 0
+      }
+    }
+  ], { minSimilarity: 95, phase: 5 });
+  assert.equal(passVerdict.verdict, 'PASS');
+
+  // Declared in CSS as Archivo, but document.fonts only loaded Roboto (unloaded webfont!) -> MUST FAIL
+  const unloadedVerdict = evaluateParityRubric([
+    {
+      route: '/',
+      viewport: 'desktop',
+      similarityPercent: 98.5,
+      liveAudit: { fonts: { bodyFont: 'Archivo, sans-serif', h1Font: 'Archivo, sans-serif', loadedFonts: ['Archivo'] } },
+      localAudit: {
+        fonts: { bodyFont: 'Archivo, sans-serif', h1Font: 'Archivo, sans-serif', loadedFonts: ['Roboto'] },
+        horizontalOverflowPx: 0
+      }
+    }
+  ], { minSimilarity: 95, phase: 5 });
+  assert.equal(unloadedVerdict.verdict, 'FAIL');
+  assert.ok(unloadedVerdict.defects.some((d) => d.category === 'font-drift'));
+});
+
 test('evaluateParityRubric rejects empty results, NaN threshold, font drift, and desktop/tablet overflow', () => {
-  // Empty audit MUST FAIL
   const emptyVerdict = evaluateParityRubric([], { minSimilarity: 95, phase: 5 });
   assert.equal(emptyVerdict.verdict, 'FAIL');
   assert.equal(emptyVerdict.defects[0].category, 'empty-audit');
 
-  // NaN / out-of-range threshold MUST throw
   assert.throws(() => evaluateParityRubric([], { minSimilarity: Number.NaN }), RangeError);
   assert.throws(() => evaluateParityRubric([], { minSimilarity: 150 }), RangeError);
 
-  // Font drift + tablet overflow MUST FAIL even when screenshots look 99% similar
   const driftVerdict = evaluateParityRubric([
     {
       route: '/about',
@@ -73,7 +189,6 @@ test('evaluateParityRubric rejects empty results, NaN threshold, font drift, and
   assert.ok(cats.includes('horizontal-overflow'));
   assert.ok(driftVerdict.defects.every((d) => d.id.startsWith('DEF-5-') && d.remediation));
 
-  // NaN similarity and missing local <h1> must FAIL without crashing on missing optional arrays
   const nanVerdict = evaluateParityRubric([
     {
       route: '/',
@@ -87,6 +202,130 @@ test('evaluateParityRubric rejects empty results, NaN threshold, font drift, and
   assert.ok(nanVerdict.defects.some((d) => d.category === 'visual-parity'));
   assert.ok(nanVerdict.defects.some((d) => d.category === 'font-drift'));
   assert.ok(nanVerdict.defects.some((d) => d.category === 'console-error'));
+});
+
+test('deterministic functional QA modes (auth, seo, forms, admin including runtime upload 200 vs 404 trap) pass & catch defects', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wpreplica-judge-modes-'));
+  const smtpSink = path.join(tmpDir, 'mail-capture.jsonl');
+  const redirectsFile = path.join(tmpDir, 'redirects.json');
+  fs.writeFileSync(redirectsFile, JSON.stringify([{ from: '/?p=10', to: '/about', status: 301 }]));
+
+  const items = new Map();
+  let nextId = 1;
+  let serveUploaded = true;
+  const uploadedBlobs = new Map();
+
+  const { server, baseUrl } = await startMockServer(async (req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const authCookie = req.headers.cookie || '';
+
+    if (u.pathname === '/api/auth/login' && req.method === 'POST') {
+      const body = JSON.parse(await readBody(req));
+      if (body.email === 'admin@site.test' && body.password === 'CorrectPass!') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': 'sid=ok123; HttpOnly; Path=/' });
+        return res.end(JSON.stringify({ ok: true }));
+      }
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'invalid' }));
+    }
+    if (u.pathname === '/api/auth/me') {
+      if (authCookie.includes('sid=ok123')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ email: 'admin@site.test' }));
+      }
+      res.writeHead(401);
+      return res.end();
+    }
+    if (u.pathname === '/sitemap.xml') {
+      res.writeHead(200, { 'Content-Type': 'application/xml' });
+      return res.end('<urlset><url><loc>http://localhost/</loc></url></urlset>');
+    }
+    if (u.pathname === '/robots.txt') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      return res.end('User-agent: *\nAllow: /');
+    }
+    if (u.pathname === '/' && u.search === '?p=10') {
+      res.writeHead(301, { Location: '/about' });
+      return res.end();
+    }
+    if (u.pathname === '/' || u.pathname === '/about') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      return res.end('<html><head><title>Site</title><meta name="description" content="Desc"><link rel="alternate" hreflang="es" href="/"><link rel="alternate" hreflang="en" href="/en/"></head><body>Hi</body></html>');
+    }
+    if (u.pathname === '/api/forms/contact' && req.method === 'POST') {
+      const body = JSON.parse(await readBody(req));
+      if (!body.email) { res.writeHead(422); return res.end(); }
+      if (body.website) { res.writeHead(200); return res.end(JSON.stringify({ ok: true })); } // silent honeypot drop
+      fs.appendFileSync(smtpSink, `${JSON.stringify({ to: 'owner@site.test', from: body.email })}\n`);
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true }));
+    }
+    if (u.pathname === '/api/admin/products') {
+      if (!authCookie.includes('sid=ok123')) { res.writeHead(401); return res.end(); }
+      if (req.method === 'POST') {
+        const body = JSON.parse(await readBody(req));
+        const id = nextId++;
+        items.set(String(id), { id, ...body });
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ id }));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify([...items.values()]));
+    }
+    if (u.pathname.startsWith('/api/admin/products/')) {
+      if (!authCookie.includes('sid=ok123')) { res.writeHead(401); return res.end(); }
+      const id = u.pathname.split('/').pop();
+      if (!items.has(id)) { res.writeHead(404); return res.end(); }
+      if (req.method === 'GET') { res.writeHead(200); return res.end(JSON.stringify(items.get(id))); }
+      if (req.method === 'PATCH') {
+        const patch = JSON.parse(await readBody(req));
+        items.set(id, { ...items.get(id), ...patch });
+        res.writeHead(200); return res.end(JSON.stringify(items.get(id)));
+      }
+      if (req.method === 'DELETE') { items.delete(id); res.writeHead(204); return res.end(); }
+    }
+    if (u.pathname === '/api/admin/upload' && req.method === 'POST') {
+      if (!authCookie.includes('sid=ok123')) { res.writeHead(401); return res.end(); }
+      await readBody(req);
+      uploadedBlobs.set('qa.png', Buffer.from([137, 80, 78, 71]));
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ url: '/api/uploads/qa.png' }));
+    }
+    if (u.pathname === '/api/uploads/qa.png') {
+      if (serveUploaded && uploadedBlobs.has('qa.png')) {
+        res.writeHead(200, { 'Content-Type': 'image/png' });
+        return res.end(uploadedBlobs.get('qa.png'));
+      }
+      res.writeHead(404);
+      return res.end();
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    const authRes = await runAuthMode({ localBase: baseUrl, email: 'admin@site.test', password: 'CorrectPass!' });
+    assert.equal(authRes.verdict, 'PASS');
+    assert.ok(authRes.summary.checksExecuted >= 5);
+
+    const seoRes = await runSeoMode({ localBase: baseUrl, liveBase: baseUrl, routes: ['/'], redirectsFile });
+    assert.equal(seoRes.verdict, 'PASS');
+
+    const formsRes = await runFormsMode({ localBase: baseUrl, honeypotField: 'website', smtpCaptureFile: smtpSink });
+    assert.equal(formsRes.verdict, 'PASS');
+
+    const adminPass = await runAdminMode({ localBase: baseUrl, adminEmail: 'admin@site.test', adminPassword: 'CorrectPass!', uploadPath: '/api/admin/upload' });
+    assert.equal(adminPass.verdict, 'PASS');
+
+    // Simulate Next.js `public/` build-time 404 trap -> MUST FAIL with runtime-upload-404!
+    serveUploaded = false;
+    const adminFail404 = await runAdminMode({ localBase: baseUrl, adminEmail: 'admin@site.test', adminPassword: 'CorrectPass!', uploadPath: '/api/admin/upload' });
+    assert.equal(adminFail404.verdict, 'FAIL');
+    assert.ok(adminFail404.defects.some((d) => d.category === 'runtime-upload-404'));
+  } finally {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('slugifyRoute avoids collisions between /a-b and /a/b', () => {

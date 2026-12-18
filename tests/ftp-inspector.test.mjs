@@ -11,6 +11,7 @@ import {
   isWpGeneratedThumbnail,
   classifyWordPressPlugins,
   parseThemeStyleHeader,
+  extractPhpTemplateAssetRefs,
   loadEnvFile
 } from '../scripts/ftp-inspector.mjs';
 
@@ -105,4 +106,27 @@ test('loadEnvFile strips export prefix & inline comments and rejects missing req
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+
+test('extractPhpTemplateAssetRefs detects cross-theme assets, uploads, and root media, and classifies ElementsKit & Yellow Pencil', () => {
+  const php = `
+    <video src="/hero-company.mp4" poster="https://site.test/wp-content/themes/betheme-child/assets/poster.jpg"></video>
+    <img src="/wp-content/themes/legacy-theme/assets/timeline-fruit.png" />
+    <a href="/catalog-2026.pdf">Download PDF</a>
+    <img src="https://site.test/wp-content/uploads/2025/01/coop.webp" />
+  `;
+  const refs = extractPhpTemplateAssetRefs(php);
+  assert.deepEqual(refs.themeAssets, [
+    'wp-content/themes/betheme-child/assets/poster.jpg',
+    'wp-content/themes/legacy-theme/assets/timeline-fruit.png'
+  ]);
+  assert.deepEqual(refs.uploadAssets, ['wp-content/uploads/2025/01/coop.webp']);
+  assert.deepEqual(refs.rootMediaFiles, ['catalog-2026.pdf', 'hero-company.mp4']);
+
+  const classified = classifyWordPressPlugins(['elementskit-lite', 'waspthemes-yellow-pencil', 'polylang'], ['betheme']);
+  assert.ok(classified.detected.pageBuilders.includes('elementskit-lite'));
+  assert.ok(classified.detected.pageBuilders.includes('waspthemes-yellow-pencil'));
+  assert.ok(classified.detected.pageBuilders.includes('theme:betheme'));
+  assert.ok(classified.detected.i18n.includes('polylang'));
 });

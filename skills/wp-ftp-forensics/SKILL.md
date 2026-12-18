@@ -68,19 +68,28 @@ Remove `.wpreplica/tmp/wp-config.php` immediately after parsing.
 - Consult [Page Builders Map](./references/page-builders-map.md) to identify how the site stores page layouts and animations.
 - Consult [Shared Hosting DB Guide](./references/shared-hosting-db-guide.md) whenever `wp-config-sanitized.json` reports `database.isLocalhostOnly === true` or port `3306` is firewalled externally.
 
-### 5. Selective Theme Pull & Deduplicated Media Sync (Phase 3 Only)
-After Phase 2 approval and Phase 3 SQL extraction (which provides `stylesheet` / `template` in `site-options.json` and `referencedThumbnails` in `media-manifest.json`):
+### 5. Selective Theme, Builder CSS, Custom PHP Templates & Media Sync (Phase 3 Only)
+After Phase 2 approval:
+1. Inspect `triage-summary.json` (`rootMediaFiles`, `customPageTemplates`, `hasElementorCss`) and `site-options.json` (`stylesheet`, `template`, `customPageTemplates`):
 ```bash
-# Pull only active theme (and parent theme if child theme is used)
+# Pull active theme (and parent theme if child theme is used)
 wpreplica-ftp pull-dir \
   --env .wpreplica/.env.local \
   --remote wp-content/themes/<stylesheet> \
   --dest .wpreplica/source/theme/<stylesheet>
 
-# Resumable, sibling-aware deduplicated media download
+# Pull Elementor CSS (and Yellow Pencil CSS if present) so wpreplica-sql --css-dir captures background-image: url(...) assets
+wpreplica-ftp pull-dir \
+  --env .wpreplica/.env.local \
+  --remote wp-content/uploads/elementor/css \
+  --dest .wpreplica/source/elementor-css
+
+# Resumable, sibling-aware deduplicated media download + root media (/*.mp4, *.pdf)
 wpreplica-ftp sync-media \
   --env .wpreplica/.env.local \
   --manifest .wpreplica/manifests/media-manifest.json \
   --dest .wpreplica/source/uploads \
-  --dedupe-thumbnails
+  --dedupe-thumbnails --include-root-media
 ```
+2. If any custom PHP page template (`page-*.php`, e.g., `page-about.php`) hardcodes assets from another theme (`wp-content/themes/<other-theme>/assets/`), pull that specific asset folder read-only via `wpreplica-ftp pull-dir`.
+3. Whenever the only available SQL dump on `localhost`-only shared hosting is older than the live site, run `wpreplica-rest-sync --url <liveUrl> --sql-manifests .wpreplica/manifests --out .wpreplica/manifests` to reconcile live public pages/posts/media and `<head>` SEO/hreflang/JSON-LD while keeping private SQL data (users, forms, redirects, SMTP) intact.

@@ -18,13 +18,13 @@ Use this skill to drive an end-to-end, high-fidelity WordPress-to-Code migration
 | :--- | :--- | :--- | :--- |
 | **0. Intake** | `wpreplica-orchestrator` + `wpreplica-inspector` | Collect live URL + FTP/SFTP creds in `.wpreplica/.env.local`, test read-only access | Read-only connection PASS |
 | **1. Triage** | `wpreplica-inspector` | Lightweight inventory: WP version, theme, plugins, page builder, WooCommerce, SMTP/Forms, DB access path | `triage-summary.json` written |
-| **2. Interview & Plan** | `wpreplica-orchestrator` | Run structured interview rounds using [Stack Interview Matrix](./references/stack-interview-matrix.md) & author `MIGRATION_PLAN.md` | **Explicit User Approval** |
-| **3. Deep Forensics** | `wpreplica-inspector` | Chunked deterministic extraction of SQL/PHP-serialized data, active theme, deduplicated media, design tokens & motion telemetry | All `.wpreplica/manifests/*.json` valid |
-| **4. Foundation** | `wpreplica-backend` + `wpreplica-frontend` | Target scaffold, design system, DB schema, Auth/RBAC, WP password migration, idempotent ETL | **Judge Gate #1 PASS** |
-| **5. Pages & Motion** | `wpreplica-frontend` | Clone header, footer & pages in batches of 2–3 with full animations & responsive breakpoints | **Judge Gate #2 PASS (per batch)** |
-| **6. News, CPTs & SEO** | `wpreplica-backend` + `wpreplica-frontend` | News/blog archives, pagination, CPTs, search, sitemaps, OG/JSON-LD, 301 redirects | **Judge Gate #3 PASS** |
-| **7. Forms & SMTP** | `wpreplica-backend` + `wpreplica-frontend` | Clone all forms, validation, DB submission inbox & SMTP transport verified via local sink | **Judge Gate #4 PASS** |
-| **8. WooCommerce & Admin** | `wpreplica-backend` + `wpreplica-frontend` | Storefront (variations, cart, coupons, checkout) + full `/admin` Product Studio & CMS | **Judge Gate #5 PASS** |
+| **2. Interview & Plan** | `wpreplica-orchestrator` | Run structured interview rounds (including Visual Fidelity Mode: `1:1 Pixel-Exact` vs `Modernized Faithful` & archetype batching) using [Stack Interview Matrix](./references/stack-interview-matrix.md) & author `MIGRATION_PLAN.md` | **Explicit User Approval** |
+| **3. Deep Forensics** | `wpreplica-inspector` | Chunked deterministic extraction: SQL/PHP-serialized data (Polylang/WPML, true permalinks, `--css-dir` assets), hybrid `wpreplica-rest-sync`, theme + root media sync, `wpreplica-blueprint` refs & DOM blueprints, `wpreplica-motion` telemetry | All `.wpreplica/manifests/*.json` & `.wpreplica/refs/*.png` valid |
+| **4. Foundation** | `wpreplica-backend` + `wpreplica-frontend` | Target scaffold, design system, DB schema, Auth/RBAC, WP password migration, idempotent ETL | **Judge Gate #1 (`--mode auth`) PASS** |
+| **5. Pages & Motion** | `wpreplica-frontend` | Inspect `.wpreplica/refs/` + DOM blueprints BEFORE coding; clone header, footer & pages by archetype/batch with full animations | **Judge Gate #2 (`--mode visual`) PASS** |
+| **6. News, CPTs & SEO** | `wpreplica-backend` + `wpreplica-frontend` | News/blog archives, pagination, CPTs, search, sitemaps, OG/JSON-LD, Polylang/WPML hreflang, 301 redirects | **Judge Gate #3 (`--mode seo` + visual) PASS** |
+| **7. Forms & SMTP** | `wpreplica-backend` + `wpreplica-frontend` | Clone all forms, validation, DB submission inbox & SMTP transport verified via local sink | **Judge Gate #4 (`--mode forms`) PASS** |
+| **8. WooCommerce & Admin** | `wpreplica-backend` + `wpreplica-frontend` | Storefront (variations, cart, coupons, checkout) + full `/admin` Product Studio & CMS (with runtime upload handler `/api/uploads/[...path]`) | **Judge Gate #5 (`--mode admin` + E2E) PASS** |
 | **9. Final Audit & Cutover** | `wpreplica-judge` + `wpreplica-orchestrator` | Full-site 3-viewport sweep, `PARITY_REPORT.md` & `DEPLOYMENT_GUIDE.md` | **Final Judge PASS** |
 
 ## State Persistence & Resumability

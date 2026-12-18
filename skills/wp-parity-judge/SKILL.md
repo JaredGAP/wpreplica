@@ -15,27 +15,47 @@ Use this skill ONLY from **`wpreplica-judge`** (or when auditing a completed pha
 ## Step 1 — Ensure Local App Server Is Reachable
 
 1. Check whether the local cloned app is already serving on the expected port (e.g., `http://localhost:3000`).
-2. If not running, launch the app's dev or production-preview server in the background and wait until TCP/HTTP `200` responds cleanly.
+2. If not running, launch the app server in the background and wait until TCP/HTTP `200` responds cleanly.
+   - **Windows / NAS / SMB Note**: Prefer `next build && next start` (production server) over `next dev` (Watchpack fails on SMB/UNC network shares) and run Node entrypoints directly if `.bin` shims misbehave on UNC paths.
 3. Ensure `SMTP_CAPTURE_MODE=local` is set for Phase 7 & 8 tests so zero live emails leave the machine.
 
-## Step 2 — Run Quantitative Parity Script
+## Step 2 — Run Quantitative Multi-Mode Parity Script (`wpreplica-judge`)
 
-Scope audited routes to the active phase (Phase 4 runs functional boot/ETL/auth checks without requiring `>= 95%` page visual parity; Phases 5–8 pass only the batch/phase routes via `--route ...`; Phase 9 sweeps the full `.wpreplica/manifests/routes.json`).
-
-Note that `wpreplica-judge` exits with code **`0`** on `PASS`, **`2`** on a completed `FAIL` verdict, and **`1`** on argument/runtime error:
+Scope audited routes and `--mode` to the active phase (`visual`, `auth`, `seo`, `forms`, `admin`). Note that `wpreplica-judge` exits with code **`0`** on `PASS`, **`2`** on a completed `FAIL` verdict, and **`1`** on argument/runtime error:
 ```bash
-wpreplica-judge \
-  --live "https://example.com" \
-  --local "http://localhost:3000" \
+# Phase 4 — Auth & Dual-Hash Upgrade QA
+wpreplica-judge --mode auth --local "http://localhost:3000" \
+  --test-email "user@example.test" --test-password "<pass>" \
+  --phase 4 --verdict-out ".wpreplica/reports/phase-4-verdict.json"
+
+# Phase 5 & 9 — Visual Parity (clamps live overflow to vp.width, normalizes next/font, auto-dismisses cookie/preloader overlays via display:none)
+wpreplica-judge --mode visual \
+  --live "https://example.com" --local "http://localhost:3000" \
   --route "/" --route "/about" \
   --out ".wpreplica/reports/phase-5" \
   --verdict-out ".wpreplica/reports/phase-5-verdict.json" \
-  --phase 5 \
-  --min-similarity 95
+  --phase 5 --min-similarity 95
+
+# Phase 6 — SEO, 301 Redirects, Sitemap & Search QA
+wpreplica-judge --mode seo --local "http://localhost:3000" --live "https://example.com" \
+  --redirects-file ".wpreplica/manifests/redirects.json" --routes ".wpreplica/manifests/routes.json" \
+  --phase 6 --verdict-out ".wpreplica/reports/phase-6-verdict.json"
+
+# Phase 7 — Forms Validation, Honeypot & Local SMTP Sink QA
+wpreplica-judge --mode forms --local "http://localhost:3000" \
+  --form-path "/api/forms/contact" --honeypot-field "website" \
+  --smtp-capture-file ".wpreplica/tmp/mail-capture.jsonl" \
+  --phase 7 --verdict-out ".wpreplica/reports/phase-7-verdict.json"
+
+# Phase 8 — Admin CRUD + Runtime Upload HTTP 200 Fetchability QA
+wpreplica-judge --mode admin --local "http://localhost:3000" \
+  --admin-email "admin@example.test" --admin-password "<pass>" \
+  --crud-path "/api/admin/products" --upload-path "/api/admin/upload" \
+  --phase 8 --verdict-out ".wpreplica/reports/phase-8-verdict.json"
 ```
-This script produces:
-- Side-by-side full-page screenshots: `live-<slug>-<viewport>.png`, `local-<slug>-<viewport>.png`, and `diff-<slug>-<viewport>.png` across `desktop` (`1440×900`), `tablet` (`768×1024`), and `mobile` (`390×844`).
-- Detailed `metrics.json` and canonical `phase-<N>-verdict.json` with visual similarity %, primary font family drift (live vs local), console/page errors, broken images, HTTP `>= 400` & `requestfailed` errors, horizontal overflow on all viewports, and in-viewport scroll-animation settlement checks.
+In `--mode visual`, the script produces:
+- Side-by-side full-page screenshots: `live-<slug>-<viewport>.png` (clamped to `vp.width` when the live WP site overflows horizontally, logging a `live-site-horizontal-overflow` warning instead of blocking a clean local clone), `local-<slug>-<viewport>.png`, and `diff-<slug>-<viewport>.png` across `desktop` (`1440×900`), `tablet` (`768×1024`), and `mobile` (`390×844`).
+- Detailed `metrics.json` and canonical `phase-<N>-verdict.json` with visual similarity %, `next/font`-normalized primary font parity verified against `document.fonts`, console/page errors, broken images (after font + lazy-image completion), HTTP `>= 400` & `requestfailed` errors, strict `0px` local horizontal overflow across all viewports, and in-viewport scroll-animation settlement checks.
 
 ## Step 3 — Run Interactive Browser Verification (Harness-Agnostic)
 

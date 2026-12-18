@@ -27,13 +27,14 @@ These rules apply across every AI coding harness (Claude Code, Cursor, OpenAI Co
 ## 4. Deterministic Extraction Over Raw Context Flooding
 
 - Never read raw multi-megabyte `.sql` dumps, raw `uploads/` binaries, or minified bundle dumps directly into LLM context.
-- Use `wpreplica-wpconfig`, `wpreplica-sql`, `wpreplica-ftp`, and `wpreplica-motion` to produce clean, bounded JSON manifests under `.wpreplica/manifests/`.
+- Use `wpreplica-wpconfig`, `wpreplica-sql`, `wpreplica-rest-sync`, `wpreplica-ftp`, `wpreplica-blueprint`, and `wpreplica-motion` to produce clean, bounded JSON manifests under `.wpreplica/manifests/` and viewport-clamped reference screenshots under `.wpreplica/refs/`.
+- `wpreplica-frontend` MUST inspect `.wpreplica/refs/<slug>-{desktop,tablet,mobile}.png` and `.wpreplica/manifests/blueprints/<slug>.json` before writing JSX/CSS for any route batch (never code blind from raw text).
 
 ## 5. Separation of Powers & Mandatory Adversarial Judge Gate
 
 - **Builders build; the Judge verifies.** When acting as `wpreplica-judge`, NEVER edit application source files—only write screenshots and verdict reports inside `.wpreplica/reports/`.
 - No implementation phase (Phases 4 through 9) may be marked `done` in `.wpreplica/state.json` until `wpreplica-judge` runs live browser verification against the online WordPress site and writes a verified `PASS` verdict to `.wpreplica/reports/phase-<N>-verdict.json` (enforced by `wpreplica-state complete-phase`).
-- If `wpreplica-judge` returns `FAIL`, route its structured defect report back to `wpreplica-backend` or `wpreplica-frontend` and re-judge. Reaching 3 consecutive failed cycles automatically escalates the phase to the user with visual evidence.
+- If `wpreplica-judge` returns `FAIL`, route its structured defect report back to `wpreplica-backend` or `wpreplica-frontend` and re-judge. Reaching 3 consecutive failed cycles automatically escalates the phase to the user with visual evidence. Any user-approved exception for a proven live-site defect must be logged explicitly via `wpreplica-state ... --override-reason "<documented rationale>"`.
 
 ## 6. Safe Outbound Email & Payment Testing
 

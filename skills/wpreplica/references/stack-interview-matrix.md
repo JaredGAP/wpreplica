@@ -2,9 +2,12 @@
 
 During Phase 2, present the Phase 1 `triage-summary.json` and `wp-config-sanitized.json` findings first, then ask ONLY the questions relevant to the discovered site using your harness's structured question prompt or concise numbered choices in chat (group 2–4 questions per round so the user is not overwhelmed).
 
-## Round 1 — Core Architecture (Always Ask)
+## Round 1 — Core Architecture & Visual Fidelity (Always Ask)
 
-1. **Target Frontend / Full-Stack Framework**:
+1. **Visual Fidelity Mode**:
+   - `(Recommended) 1:1 Pixel-Exact Clone` — Preserve exact computed geometry, section heights, wave/shape dividers, absolute-positioned hotspots/illustrations, carousel slide order + initial active slide, breakpoints, and interactive behaviors using Phase 3 `.wpreplica/refs/` screenshots & DOM blueprints.
+   - `Modernized Faithful Redesign` — Keep brand identity, typography, palette, and content structure while normalizing spacing and components into a clean modern design system.
+2. **Target Frontend / Full-Stack Framework**:
    - `(Recommended) Next.js (App Router, React, TypeScript, Tailwind CSS)`
    - `Astro + React/Svelte Islands + TypeScript + Tailwind CSS`
    - `Nuxt 3 (Vue 3, TypeScript, Tailwind CSS)`
@@ -12,15 +15,15 @@ During Phase 2, present the Phase 1 `triage-summary.json` and `wp-config-sanitiz
    - `Remix / React Router v7 (React, TypeScript, Tailwind CSS)`
    - `React + Vite SPA with Node.js (Fastify/Express) API`
    - `Laravel + Blade/Inertia (PHP)`
-2. **Database Engine & ORM**:
+3. **Database Engine & ORM**:
    - `(Recommended) PostgreSQL + Prisma ORM (Docker-ready local dev)`
    - `PostgreSQL + Drizzle ORM`
    - `Supabase (PostgreSQL + Auth + Storage)`
    - `SQLite / LibSQL (zero-config local file, Turso-ready)`
    - `MySQL 8 + Prisma/Drizzle`
    - `MongoDB + Mongoose`
-3. **Media Library Storage**:
-   - `(Recommended) Local filesystem (/public/uploads) with clean abstraction ready for S3/R2`
+4. **Media Library Storage**:
+   - `(Recommended) Local filesystem (/public/uploads + dynamic /api/uploads/[...path] runtime handler in Next.js) ready for S3/R2`
    - `Cloudflare R2 (S3-compatible)`
    - `AWS S3`
    - `Supabase Storage`
@@ -60,4 +63,8 @@ During Phase 2, present the Phase 1 `triage-summary.json` and `wp-config-sanitiz
    - `(Recommended) Preserve exact URL slugs, SEO meta (Yoast/RankMath/OG/JSON-LD) and generate 301 redirect rules`
    - `Include historical WooCommerce Orders and Customer Reviews`
    - `Skip post revisions, trashed items, and spam comments`
-   - `Preserve multilingual routes (WPML/Polylang)` *(show only if i18n plugin detected)*
+## Template Archetype Batching Note (For Large / Bilingual Sites)
+
+When triage or SQL extraction reveals many pages sharing a single layout template (for example, 24 product/variety detail pages or bilingual ES/EN mirrors), structure Phase 5 batches in `MIGRATION_PLAN.md` by **Template Archetype**:
+1. Clone and 1:1-validate one canonical archetype route first via `wpreplica-judge`.
+2. Bind all remaining instances dynamically to the validated template and run data/image/translation parity verification across all instances instead of creating 24 slow redundant batches.

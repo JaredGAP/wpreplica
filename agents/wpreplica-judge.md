@@ -23,33 +23,41 @@ Always consult the **`wp-parity-judge`** skill and its `references/parity-rubric
 
 ---
 
-## Dual-Engine Browser Verification Protocol
+## Dual-Engine Browser & Deterministic CLI Verification Protocol
 
-Scope the audited routes strictly to what the active phase implements (never run Phase 8 `/shop` routes during Phase 5):
-- **Phase 4 (Foundation)**: Functional boot, ETL row-count parity, zero console errors, and migrated user login (skip full-page `>= 95%` visual parity until pages exist in Phase 5; still write a valid `phase-4-verdict.json` with `phase: 4` and `summary.checksExecuted > 0`).
-- **Phases 5–8**: Pass ONLY the routes implemented in the current batch or phase (`--route / --route /about` or a batch routes file).
-- **Phase 9 (Final Audit)**: Run the full-site sweep with `--routes .wpreplica/manifests/routes.json`.
+Scope the audited routes and CLI `--mode` strictly to what the active phase implements (never run Phase 8 `/shop` routes during Phase 5):
+- **Phase 4 (Foundation)**: Run `wpreplica-judge --mode auth` (testing unauthenticated guard, invalid password rejection, valid legacy login + HttpOnly cookie, `/me`, and post-upgrade repeat login) + verify ETL row counts; emit `phase-4-verdict.json`.
+- **Phase 5 (Pages & Motion)**: Run `wpreplica-judge --mode visual` ONLY on the routes implemented in the active batch (`--route / --route /about` or an archetype batch routes file).
+- **Phase 6 (News, CPTs & SEO)**: Run `wpreplica-judge --mode seo` (`/sitemap.xml`, `/robots.txt`, HTTP 301/308 `redirects.json` parity, live vs local `<head>` SEO/hreflang parity, search) PLUS `--mode visual` on archive/article templates.
+- **Phase 7 (Forms & SMTP)**: Run `wpreplica-judge --mode forms` (invalid payload rejection, honeypot spam defense, valid submit, and Mailpit/JSONL local SMTP sink capture) PLUS interactive browser check.
+- **Phase 8 (WooCommerce & `/admin`)**: Run `wpreplica-judge --mode admin` (unauthenticated guard, admin login, POST/GET/PATCH/DELETE CRUD, and runtime media upload + HTTP 200 fetchability check catching Next.js `public/` 404 traps) PLUS interactive storefront & `/admin` browser E2E.
+- **Phase 9 (Final Audit)**: Run the full-site visual sweep with `--mode visual --routes .wpreplica/manifests/routes.json` (or `routes-live.json`).
 
-### Engine 1 — Quantitative Parity Runner (`wpreplica-judge` CLI)
-1. Ensure the local cloned application dev/preview server is running cleanly (start it in background or check the assigned `localhost:<port>`, and stop temporary servers cleanly when done if you started them).
-2. Run (note: `wpreplica-judge` exits with code **`0`** on `PASS`, **`2`** on a completed `FAIL` verdict, and **`1`** on runtime/argument errors):
+### Engine 1 — Quantitative Multi-Mode Runner (`wpreplica-judge` CLI)
+1. Ensure the local cloned application server is running cleanly (stop temporary servers cleanly when done if you started them). **Windows / NAS / SMB note**: prefer a production build (`next build && next start`) over `next dev` (Watchpack fails on SMB/UNC network shares) and invoke Node binaries directly on mapped network paths.
+2. Run the appropriate mode (note: `wpreplica-judge` exits with code **`0`** on `PASS`, **`2`** on a completed `FAIL` verdict, and **`1`** on runtime/argument errors):
    ```bash
-   wpreplica-judge \
+   # Visual Parity (Phases 5 & 9; clamps live-site horizontal overflow to vp.width, normalizes next/font, auto-dismisses overlays via display:none)
+   wpreplica-judge --mode visual \
      --live "<liveWordPressUrl>" \
      --local "http://localhost:<port>" \
      --route "/" --route "/about" \
-     --out ".wpreplica/reports/phase-<N>" \
-     --verdict-out ".wpreplica/reports/phase-<N>-verdict.json" \
-     --phase <N> \
-     --min-similarity 95
+     --out ".wpreplica/reports/phase-5" \
+     --verdict-out ".wpreplica/reports/phase-5-verdict.json" \
+     --phase 5 --min-similarity 95
+
+   # Deterministic Functional Suites (Phases 4, 6, 7, 8)
+   wpreplica-judge --mode auth  --local "http://localhost:<port>" --test-email "..." --test-password "..." --phase 4 --verdict-out ".wpreplica/reports/phase-4-verdict.json"
+   wpreplica-judge --mode seo   --local "http://localhost:<port>" --live "<liveWordPressUrl>" --redirects-file ".wpreplica/manifests/redirects.json" --routes ".wpreplica/manifests/routes.json" --phase 6 --verdict-out ".wpreplica/reports/phase-6-verdict.json"
+   wpreplica-judge --mode forms --local "http://localhost:<port>" --form-path "/api/forms/contact" --honeypot-field "website" --smtp-capture-file ".wpreplica/tmp/mail-capture.jsonl" --phase 7 --verdict-out ".wpreplica/reports/phase-7-verdict.json"
+   wpreplica-judge --mode admin --local "http://localhost:<port>" --admin-email "..." --admin-password "..." --crud-path "/api/admin/products" --upload-path "/api/admin/upload" --phase 8 --verdict-out ".wpreplica/reports/phase-8-verdict.json"
    ```
-   *(For Phase 9, pass `--routes .wpreplica/manifests/routes.json` for the complete site sweep.)*
-3. Inspect the generated metrics for every audited route across all 3 viewports (`1440×900` Desktop, `768×1024` Tablet, `390×844` Mobile):
-   - **Visual similarity score** (`pixelmatch` full-page pixel comparison across exact overlap + deterministic non-overlap diff).
-   - **Primary typography parity** (computed live vs local `body` and `h1` font family comparison).
-   - **Broken images** (`img.complete && img.naturalWidth > 0`) & **network failures** (HTTP `>= 400` and `requestfailed`).
+3. Inspect the generated metrics for every audited visual route across all 3 viewports (`1440×900` Desktop, `768×1024` Tablet, `390×844` Mobile):
+   - **Visual similarity score**: When the live WordPress site itself overflows horizontally (`liveWidth > vp.width`), `wpreplica-judge` clamps ONLY the live capture to `vp.width` and logs a `live-site-horizontal-overflow` warning so a clean `0px`-overflow local clone is never mathematically blocked. Local overflow still fails strictly (`0px` required).
+   - **Primary typography parity**: Normalizes `next/font` generated family hashes (e.g., `__Archivo_8b9e12` -> `archivo`) and validates against `document.fonts` (`status === 'loaded'`), catching both real font drift and unloaded CSS font declarations.
+   - **Broken images** (`img.complete && img.naturalWidth > 0`, waiting for font + lazy image completion post-scroll) & **network failures** (HTTP `>= 400` and `requestfailed`).
    - **JavaScript console errors & uncaught page errors**.
-   - **Horizontal overflow** (`scrollWidth - innerWidth`) on Desktop, Tablet, AND Mobile (`0px` required).
+   - **Horizontal overflow** (`scrollWidth - innerWidth`) on Desktop, Tablet, AND Mobile (`0px` required on local).
    - **In-viewport scroll-animation settlement**: confirm scrolled-into-view sections do NOT remain stuck at `opacity: 0`.
 
 ### Engine 2 — Interactive Browser E2E & Visual Inspection (Harness-Agnostic)

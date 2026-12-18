@@ -11,6 +11,7 @@ import {
   registerPhaseBatches,
   updateBatchVerdict,
   recordJudgeVerdict,
+  recordPhaseEvidence,
   completePhase
 } from '../scripts/lib/state-store.mjs';
 
@@ -109,6 +110,48 @@ test('enforces plan approval, strict Judge PASS gates, phase binding, 3-cycle lo
     // Secret guardrails block both sensitive keys and credential URLs
     state.liveUrl = 'https://admin:SecretPass@staging.example';
     assert.throws(() => saveState(statePath, state), /Security guardrail violation/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+test('supports recordPhaseEvidence and audited overrideReason when a proven live-site defect is documented', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wpreplica-state-override-'));
+  try {
+    const state = createInitialState({ projectId: 'override-demo', liveUrl: 'https://demo.example' });
+    state.planApproved = true;
+
+    recordPhaseEvidence(state, 6, {
+      label: 'seo-redirects-check',
+      reportPath: '.wpreplica/reports/phase-6-seo.json',
+      note: 'Verified 42 redirects and hreflang pairs',
+      metrics: { redirectsChecked: 42 }
+    });
+    assert.equal(state.phases['6'].evidence.length, 1);
+    assert.equal(state.phases['6'].evidence[0].label, 'seo-redirects-check');
+
+    const reportsDir = path.join(tmpDir, '.wpreplica', 'reports');
+    fs.mkdirSync(reportsDir, { recursive: true });
+    const failReport = path.join(reportsDir, 'phase-5-fail.json');
+    fs.writeFileSync(failReport, JSON.stringify({ phase: 5, verdict: 'FAIL', summary: { checksExecuted: 3 } }));
+
+    recordJudgeVerdict(state, 5, { verdict: 'FAIL', reportPath: failReport });
+
+    // Short/empty override reason MUST be rejected
+    assert.throws(
+      () => completePhase(state, 5, { workspaceRoot: tmpDir, overrideReason: 'too short' }),
+      /at least 10 characters/
+    );
+
+    // Valid documented override reason STILL checks phase + checksExecuted > 0 and leaves permanent audit trail
+    completePhase(state, 5, {
+      workspaceRoot: tmpDir,
+      overrideReason: 'Approved by user: live WordPress footer has unfixable third-party widget drift'
+    });
+    assert.equal(state.phases['5'].status, 'done');
+    assert.equal(state.phases['5'].override.originalVerdict, 'FAIL');
+    assert.match(state.phases['5'].override.reason, /Approved by user/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

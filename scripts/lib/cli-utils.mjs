@@ -5,9 +5,41 @@
  * while blocking accidental flag-swallowing), and optional Playwright loading.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+export const VIEWPORTS = Object.freeze([
+  Object.freeze({ name: 'desktop', width: 1440, height: 900 }),
+  Object.freeze({ name: 'tablet', width: 768, height: 1024 }),
+  Object.freeze({ name: 'mobile', width: 390, height: 844 })
+]);
+
+export const DEFAULT_OVERLAY_SELECTORS = Object.freeze([
+  '.cky-consent-container',
+  '.cky-overlay',
+  '.cmplz-cookiebanner',
+  '#CybotCookiebotDialog',
+  '#CybotCookiebotDialogBodyUnderlay',
+  '#loftloader-wrapper',
+  '#cookie-notice',
+  '.cookie-notice-container',
+  '.cli-bar-container',
+  '#cookie-law-info-bar',
+  '#moove_gdpr_cookie_info_bar',
+  '.cc-window',
+  '.borlabs-cookie',
+  '.wp-preloader',
+  '.preloader'
+]);
+
+export function slugifyRoute(route) {
+  if (route === '/' || !route) return 'home';
+  const base = route.replace(/^\/+|\/+$/g, '').replace(/[^a-z0-9]+/gi, '-').toLowerCase() || 'route';
+  const hash = crypto.createHash('sha1').update(route).digest('hex').slice(0, 6);
+  return `${base}-${hash}`;
+}
 
 function realpathSafe(targetPath) {
   if (typeof fs.realpathSync.native === 'function') {

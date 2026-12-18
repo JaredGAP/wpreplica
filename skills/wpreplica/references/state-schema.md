@@ -26,6 +26,7 @@
   },
   "userDecisions": {
     "targetStack": "nextjs-app-router-ts-tailwind",
+    "visualFidelityMode": "1:1-pixel-exact",
     "database": "postgresql-prisma",
     "mediaStorage": "local-public-uploads",
     "authStrategy": "dual-hash-transparent-upgrade",
@@ -66,3 +67,5 @@
 3. Reaching `3` consecutive failed cycles (`judgeCycles >= 3`) on a phase or batch automatically sets status to `"escalated_to_user"` and blocks `start-phase` and `record-verdict` retries until explicitly reset with `--reset-escalation` after user intervention.
 4. No secret values (`FTP_PASS`, `DB_PASSWORD`, `SMTP_PASS`, credential URLs, or API keys) may ever appear in `.wpreplica/state.json`.
 5. Update `detectedCapabilities` and `userDecisions` cleanly via `wpreplica-state set-meta --capabilities-json '{...}' --decisions-json '{...}'`.
+6. Record structured phase QA notes/artifacts cleanly via `wpreplica-state record-evidence --phase <N> --label <name> --report <path> --note "..."`.
+7. Unlocking an escalation or closing a phase when a proven live WordPress defect requires a user-approved exception requires `--override-reason "<min 10 chars documented rationale>"` (still requiring an on-disk Judge report with matching `phase` and `checksExecuted > 0`), permanently logged under `phase.override` / `phase.escalationHistory`.

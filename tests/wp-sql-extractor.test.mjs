@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractWordPressSql } from '../scripts/wp-sql-extractor.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { extractWordPressSql, resolvePostPermalink } from '../scripts/wp-sql-extractor.mjs';
 
 const SYNTHETIC_STRIPE_SECRET = ['sk', 'live', '999999999999999999999999'].join('_');
 
@@ -176,4 +179,102 @@ test('emits diagnostic warning when --prefix matches zero tables', () => {
   const res = extractWordPressSql(SYNTHETIC_WP_SQL, { prefix: 'wrong_' });
   assert.equal(res.stats.warnings.length, 1);
   assert.match(res.stats.warnings[0], /Did you mean --prefix "wp_"/);
+});
+
+
+test('extracts Polylang ES/EN translations, /%postname%/ permalinks, custom PHP templates, builder templates, and Elementor/Yellow Pencil CSS background-images', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wpreplica-css-scan-'));
+  try {
+    const elCssDir = path.join(tmpDir, 'elementor-css');
+    fs.mkdirSync(elCssDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(elCssDir, 'post-14.css'),
+      `.hero-carousel { background-image: url("https://acme-orchard.example/wp-content/uploads/2025/02/peach-bg-1024x680.jpg"); }\n.calendar-dot { background: url('/wp-content/uploads/2025/02/cal-icon.svg'); }\n`,
+      'utf8'
+    );
+
+    const polylangSql = `
+INSERT INTO \`wp_options\` VALUES
+(1, 'permalink_structure', '/%postname%/', 'yes'),
+(2, 'show_on_front', 'page', 'yes'),
+(3, 'page_on_front', '10', 'yes'),
+(4, 'polylang', 'a:2:{s:12:"default_lang";s:2:"es";s:12:"hide_default";i:1;}', 'yes');
+
+INSERT INTO \`wp_terms\` VALUES
+(1, 'Español', 'es', 0),
+(2, 'English', 'en', 0),
+(3, 'pll_home', 'pll_home', 0),
+(4, 'pll_about', 'pll_about', 0),
+(5, 'Actualidad', 'actualidad', 0);
+
+INSERT INTO \`wp_term_taxonomy\` VALUES
+(1, 1, 'language', '', 0, 2),
+(2, 2, 'language', '', 0, 2),
+(3, 3, 'post_translations', 'a:2:{s:2:"es";i:10;s:2:"en";i:20;}', 0, 2),
+(4, 4, 'post_translations', 'a:2:{s:2:"es";i:11;s:2:"en";i:21;}', 0, 2),
+(5, 5, 'category', '', 0, 1);
+
+INSERT INTO \`wp_posts\` VALUES
+(10, 1, '2025-01-01 10:00:00', '2025-01-01 10:00:00', '<p>Inicio</p>', 'Inicio', '', 'publish', 'closed', 'closed', '', 'inicio', '', '', '2025-01-01 10:00:00', '2025-01-01 10:00:00', '', 0, '', 0, 'page', '', 0),
+(20, 1, '2025-01-01 10:00:00', '2025-01-01 10:00:00', '<p>Home</p>', 'Home', '', 'publish', 'closed', 'closed', '', 'home', '', '', '2025-01-01 10:00:00', '2025-01-01 10:00:00', '', 0, '', 0, 'page', '', 0),
+(11, 1, '2025-01-02 10:00:00', '2025-01-02 10:00:00', '', 'Nosotros', '', 'publish', 'closed', 'closed', '', 'nosotros', '', '', '2025-01-02 10:00:00', '2025-01-02 10:00:00', '', 0, '', 0, 'page', '', 0),
+(21, 1, '2025-01-02 10:00:00', '2025-01-02 10:00:00', '<p>About</p>', 'About Us', '', 'publish', 'closed', 'closed', '', 'about-us', '', '', '2025-01-02 10:00:00', '2025-01-02 10:00:00', '', 0, '', 0, 'page', '', 0),
+(30, 1, '2025-04-12 09:00:00', '2025-04-12 09:00:00', '<p>Cosecha</p>', 'Nueva Cosecha', '', 'publish', 'open', 'open', '', 'nueva-cosecha', '', '', '2025-04-12 09:00:00', '2025-04-12 09:00:00', '', 0, '', 0, 'post', '', 0),
+(31, 1, '2025-04-12 09:00:00', '2025-04-12 09:00:00', '<p>Harvest</p>', 'New Harvest', '', 'publish', 'open', 'open', '', 'new-harvest', '', '', '2025-04-12 09:00:00', '2025-04-12 09:00:00', '', 0, '', 0, 'post', '', 0),
+(40, 1, '2025-01-01 09:00:00', '2025-01-01 09:00:00', '', 'Global Header', '', 'publish', 'closed', 'closed', '', 'global-header', '', '', '2025-01-01 09:00:00', '2025-01-01 09:00:00', '', 0, '', 0, 'elementskit_template', '', 0);
+
+INSERT INTO \`wp_term_relationships\` VALUES
+(10, 1, 0),
+(20, 2, 0),
+(11, 1, 0),
+(21, 2, 0),
+(30, 1, 0),
+(30, 5, 0),
+(31, 2, 0);
+
+INSERT INTO \`wp_postmeta\` VALUES
+(1, 11, '_wp_page_template', 'page-about.php'),
+(2, 40, 'elementskit_template_type', 'header');
+`;
+
+    const res = extractWordPressSql(polylangSql, { prefix: 'wp_', cssDirs: [elCssDir] });
+
+    // Polylang routes + translations.json ES <-> EN pairing
+    assert.equal(res.translations.plugin, 'polylang');
+    assert.equal(res.translations.defaultLang, 'es');
+    assert.ok(res.routes.routes.includes('/'));
+    assert.ok(res.routes.routes.includes('/en/'));
+    assert.ok(res.routes.routes.includes('/nosotros'));
+    assert.ok(res.routes.routes.includes('/en/about-us'));
+
+    const aboutEs = res.pages.find((p) => p.legacyWpId === 11);
+    assert.equal(aboutEs.route, '/nosotros');
+    assert.equal(aboutEs.language, 'es');
+    assert.equal(aboutEs.translations.en.route, '/en/about-us');
+    assert.equal(aboutEs.usesCustomPhpTemplate, true);
+    assert.equal(aboutEs.hasEmptyPostContent, true);
+    assert.equal(res.siteOptions.customPageTemplates.length, 1);
+    assert.equal(res.siteOptions.customPageTemplates[0].templateFile, 'page-about.php');
+
+    // ElementsKit header template captured in builderTemplates, NOT leaked into cpts
+    assert.equal(res.cpts.length, 0);
+    assert.equal(res.siteOptions.builderTemplates.length, 1);
+    assert.equal(res.siteOptions.builderTemplates[0].templateType, 'header');
+
+    // Real `/%postname%/` permalinks (NOT hardcoded `/blog/...`) + language prefix for EN post
+    assert.ok(res.routes.routes.includes('/nueva-cosecha'));
+    assert.ok(res.routes.routes.includes('/en/new-harvest'));
+    assert.equal(res.routes.routes.includes('/blog/nueva-cosecha'), false);
+    assert.equal(
+      resolvePostPermalink({ slug: 'nueva-cosecha', publishedAt: '2025-04-12 09:00:00' }, '/%year%/%monthnum%/%postname%/'),
+      '/2025/04/nueva-cosecha'
+    );
+
+    // Elementor CSS `background-image: url(...)` captured into BOTH referencedThumbnails AND cssReferencedAssets
+    assert.ok(res.media.referencedThumbnails.includes('2025/02/peach-bg-1024x680.jpg'));
+    assert.ok(res.media.cssReferencedAssets.some((a) => a.uploadRelativePath === '2025/02/cal-icon.svg'));
+    assert.ok(res.media.cssReferencedAssets.some((a) => a.uploadRelativePath === '2025/02/peach-bg-1024x680.jpg'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

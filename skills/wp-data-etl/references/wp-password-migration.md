@@ -28,6 +28,32 @@ password_algo      TEXT NOT NULL, -- 'argon2id' | 'bcrypt' | 'wp_phpass' | 'wp_b
    - `'reset_required'`: reject login and prompt user to click "Send password reset link".
 3. **Automatic Transparent Upgrade**: Immediately upon a valid legacy match (`wp_phpass` or `wp_bcrypt`), compute a fresh `argon2id` hash of the verified password, update `password_hash` and `password_algo = 'argon2id'` atomically, and issue the session token.
 
+### Zero-Addon Native Argon2id on Node.js 24.7+ / 26+ (Windows-Friendly)
+On **Node.js 24.7+ / 26+**, `node:crypto` ships built-in **`crypto.argon2Sync`** — eliminating `node-gyp` / C++ compiler failures on Windows while outputting standard PHC format (`$argon2id$v=19$m=65536,t=3,p=4$<salt_b64>$<hash_b64>`):
+```js
+import crypto from 'node:crypto';
+
+export function hashArgon2idNative(password) {
+  const nonce = crypto.randomBytes(16);
+  const memory = 65536; // 64 MiB
+  const passes = 3;
+  const parallelism = 4;
+  const tagLength = 32;
+  const derived = crypto.argon2Sync('argon2id', {
+    message: password,
+    nonce,
+    parallelism,
+    tagLength,
+    memory,
+    passes
+  });
+  const saltB64 = nonce.toString('base64').replace(/=+$/, '');
+  const hashB64 = derived.toString('base64').replace(/=+$/, '');
+  return `$argon2id$v=19$m=${memory},t=${passes},p=${parallelism}$${saltB64}$${hashB64}`;
+}
+```
+Verify using `crypto.argon2Sync` + `crypto.timingSafeEqual` (falling back to `@node-rs/argon2` or `argon2` on Node 20–22).
+
 ## Strategy B — Forced Password Reset Flow
 
 Use when the user chooses maximum simplicity or when the SQL dump was unavailable (WP REST/WXR fallback):

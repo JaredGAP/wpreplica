@@ -25,7 +25,7 @@ WPReplica is a **universal multi-agent kit** (`AGENTS.md` + open Agent Skills + 
 
 ## Works with every AI coding agent
 
-WPReplica has **zero vendor lock-in**. It ships standard cross-harness manifests plus a universal installer (`wpreplica-install`) and globally linkable CLI binaries (`wpreplica-ftp`, `wpreplica-wpconfig`, `wpreplica-sql`, `wpreplica-motion`, `wpreplica-judge`, `wpreplica-state`):
+WPReplica has **zero vendor lock-in**. It ships standard cross-harness manifests plus a universal installer (`wpreplica-install`) and globally linkable CLI binaries (`wpreplica-ftp`, `wpreplica-wpconfig`, `wpreplica-sql`, `wpreplica-rest-sync`, `wpreplica-blueprint`, `wpreplica-motion`, `wpreplica-judge`, `wpreplica-state`):
 
 | AI Harness / Tool | Native Entrypoint | One-Line Install Command |
 | :--- | :--- | :--- |
@@ -52,7 +52,7 @@ Requires **Node.js 20+** on macOS, Windows, or Linux.
 
 ### 1. Install CLI binaries once
 
-Cloning and running `npm link` exposes `wpreplica-ftp`, `wpreplica-wpconfig`, `wpreplica-sql`, `wpreplica-motion`, `wpreplica-judge`, `wpreplica-state`, and `wpreplica-install` inside **any** target workspace folder:
+Cloning and running `npm link` exposes `wpreplica-ftp`, `wpreplica-wpconfig`, `wpreplica-sql`, `wpreplica-rest-sync`, `wpreplica-blueprint`, `wpreplica-motion`, `wpreplica-judge`, `wpreplica-state`, and `wpreplica-install` inside **any** target workspace folder:
 
 ```bash
 git clone https://github.com/JaredGAP/wpreplica.git && cd wpreplica
@@ -141,13 +141,13 @@ flowchart TD
 | :---: | :--- | :--- | :--- |
 | **0** | **Intake & Safe Connect** | Stores FTP/FTPS/SFTP creds in gitignored `.wpreplica/.env.local`; tests read-only WordPress root access. | Read-only check `PASS` |
 | **1** | **Lightweight Triage** | Detects WP version, installed themes, plugins, mu-plugins, page builder, WooCommerce, Forms/SMTP, media estimate & DB reachability without bulk downloads. | `triage-summary.json` |
-| **2** | **Interactive Interview** | Interviews you on target framework, DB/ORM, media storage, password upgrade strategy, SMTP, animations, payment gateways, and Admin scope. | **Explicit User Approval** |
-| **3** | **Deep Forensics** | Runs deterministic Node.js CLI extractors (SQL + PHP unserializer, active theme pull, deduplicated media sync, Playwright tokens & motion telemetry). | Valid JSON manifests |
-| **4** | **Foundation & ETL** | Scaffolds target stack, design system, DB schema, Auth/RBAC + WP password verifier, and idempotent ETL with row-count verification. | **Judge Gate #1** |
-| **5** | **Pages & Animations** | Clones header, mega-menus, footer & pages in batches of 2–3 with full responsive and animation parity. | **Judge Gate #2 (per batch)** |
-| **6** | **News, CPTs & SEO** | Clones news/blog listings, pagination, categories/tags, custom post types, search, `sitemap.xml`, Yoast/RankMath/OG/JSON-LD, and 301 redirects. | **Judge Gate #3** |
-| **7** | **Forms & SMTP** | Clones all forms with validation, conditional fields, spam protection, DB submissions inbox, and SMTP delivery tested via local capture sink. | **Judge Gate #4** |
-| **8** | **WooCommerce & `/admin`** | Builds complete Storefront (variations, cart, coupons, shipping/tax, checkout) **plus** a full RBAC-protected `/admin` Product Studio & CMS panel. | **Judge Gate #5** |
+| **2** | **Interactive Interview** | Interviews you on **Visual Fidelity Mode** (`1:1 Pixel-Exact` vs `Modernized Faithful`), target framework, DB/ORM, media storage, password upgrade strategy, SMTP, animations, payment gateways, and Admin scope. | **Explicit User Approval** |
+| **3** | **Deep Forensics** | Runs deterministic Node.js CLI extractors (SQL + PHP unserializer + Polylang/WPML + true permalinks + `--css-dir` scanning, hybrid `wpreplica-rest-sync`, theme + root media sync, `wpreplica-blueprint` reference screenshots & computed DOM geometry, `wpreplica-motion` telemetry). | Valid JSON manifests & `.wpreplica/refs/` |
+| **4** | **Foundation & ETL** | Scaffolds target stack, design system, DB schema, Auth/RBAC + WP password verifier (including native Node 24.7+/26 `crypto.argon2Sync`), and idempotent ETL with row-count verification. | **Judge Gate #1 (`--mode auth`)** |
+| **5** | **Pages & Animations** | Enforces **Inspect-Before-Code** (reads `.wpreplica/refs/` screenshots & DOM blueprints first); clones header/footer, shape dividers, hotspots, sliders & pages by archetype/batch. | **Judge Gate #2 (`--mode visual`)** |
+| **6** | **News, CPTs & SEO** | Clones news/blog listings, pagination, categories/tags, custom post types, search, `sitemap.xml`, Yoast/RankMath/OG/JSON-LD, Polylang/WPML `hreflang`, and 301 redirects. | **Judge Gate #3 (`--mode seo`)** |
+| **7** | **Forms & SMTP** | Clones all forms with validation, conditional fields, spam protection, DB submissions inbox, and SMTP delivery tested via local capture sink. | **Judge Gate #4 (`--mode forms`)** |
+| **8** | **WooCommerce & `/admin`** | Builds complete Storefront (variations, cart, coupons, shipping/tax, checkout) **plus** a full RBAC-protected `/admin` Product Studio & CMS panel with production-safe runtime upload routing (`/api/uploads/[...path]`). | **Judge Gate #5 (`--mode admin`)** |
 | **9** | **Final Audit & Cutover** | Full-site 3-viewport regression sweep, final `PARITY_REPORT.md` with visual evidence, and `DEPLOYMENT_GUIDE.md`. | **Final Judge `PASS`** |
 
 ---
@@ -156,13 +156,13 @@ flowchart TD
 
 | Domain | Included Coverage |
 | :--- | :--- |
-| **Remote Access & Databases** | FTP, FTPS (explicit & implicit TLS), SFTP (password or key + passphrase), MySQL/MariaDB `.sql` & `.sql.gz` (`INSERT`, `INSERT IGNORE`, `REPLACE INTO`, `CREATE TABLE` column introspection), automatic FTP backup discovery, and phpMyAdmin/WP REST/WXR fallback when shared-hosting MySQL is `localhost`-only. |
-| **Themes & Page Builders** | Gutenberg / FSE (`theme.json`), Elementor & Elementor Pro (`_elementor_data`), Divi, WPBakery (`_wpb_shortcodes_custom_css`), Bricks (`_bricks_page_content_2`), ACF / ACF Pro (`customFields`), CPT UI, MetaBox, and classic PHP themes. |
-| **Media, News / CPTs & SEO** | Resumable, sibling-aware thumbnail-deduplicated `/wp-content/uploads` sync (preserving every crop referenced in content via `referencedThumbnails`), alt text & captions, automatic URL rewriting, news/blog archives, pagination, comments, Yoast/RankMath SEO, and 301 redirects (including `wp_redirection_items`). |
-| **Users & Passwords** | Migrates roles (`administrator`, `shop_manager`, `editor`, `author`, `customer`) and billing/shipping profile metadata with transparent dual-hash login (`phpass $P$B...` and WP 6.8+ `$wp$2y$...` upgraded to `argon2id` on first login) or optional reset-email onboarding. |
+| **Remote Access & Databases** | FTP, FTPS (explicit & implicit TLS), SFTP (password or key + passphrase), MySQL/MariaDB `.sql` & `.sql.gz` (`INSERT`, `INSERT IGNORE`, `REPLACE INTO`, `CREATE TABLE` column introspection), automatic FTP backup discovery, and hybrid **SQL + Live WP REST API & `<head>` SEO reconciliation (`wpreplica-rest-sync`)** when shared-hosting `localhost`-only SQL snapshots lag live production. |
+| **Themes, Builders & i18n** | Gutenberg / FSE (`theme.json`), Elementor & Elementor Pro (`_elementor_data`), ElementsKit (`elementskit_template`), Yellow Pencil CSS, Betheme, Divi, WPBakery, Bricks, ACF / ACF Pro (`customFields`), custom PHP page templates (`page-*.php`), and **Polylang / WPML multilingual route & translation-pair extraction (`translations.json`)**. |
+| **Media, News / CPTs & SEO** | Resumable, sibling-aware thumbnail-deduplicated `/wp-content/uploads` + root media (`--include-root-media` for `/*.mp4`, `*.pdf`) sync, CSS `background-image: url(...)` scanning (`--css-dir`), true `permalink_structure` resolution (`/%postname%/`, `/%year%/%monthnum%/%postname%/`, etc.), automatic URL rewriting, Next.js production runtime upload routing (`/api/uploads/[...path]`), Yoast/RankMath/live `<head>` SEO, and 301 redirects. |
+| **Users & Passwords** | Migrates roles (`administrator`, `shop_manager`, `editor`, `author`, `customer`) and billing/shipping profile metadata with transparent dual-hash login (`phpass $P$B...` and WP 6.8+ `$wp$2y$...` upgraded to `argon2id` on first login — with zero-addon native `crypto.argon2Sync` guidance for Node 24.7+/26+) or optional reset-email onboarding. |
 | **Forms & SMTP** | Contact Form 7, WPForms, Gravity Forms, Fluent Forms, Ninja Forms, Formidable, Elementor Pro Forms + WP Mail SMTP, FluentSMTP, Post SMTP, Easy WP SMTP (v1 & v2+), and `wp-config.php` `WPMS_*` constants migrated safely to `.env.local` + DB submission inbox. |
 | **WooCommerce + Custom `/admin`** | Simple, Variable, Grouped, External, Virtual & Downloadable products, attributes `pa_*`, variation matrices, sale schedules, stock/backorders, category thumbnails (`wp_termmeta`), coupons, product reviews, shipping zones, tax rates, **both HPOS (`wp_wc_orders` + `wc_orders_meta` + `wc_order_addresses`) & legacy orders + line items** (with 50 newest in `recentOrders` summary + full count), payment adapters (including `woocommerce-ppcp-settings`)—**plus a full `/admin` Product Studio** (drag-and-drop gallery uploader, variation matrix editor, orders, customers, coupons, news/pages CMS, media, form inbox, users, and SMTP settings). |
-| **Animations & Micro-Interactions** | Live Playwright telemetry extracts `:root`/`body`/`.elementor-kit-*` CSS vars (including inside `@layer`/`@media`/`@supports`), `@keyframes`, transitions, Elementor motion effects, AOS/WOW scroll reveals, GSAP/ScrollTrigger, Lenis/Locomotive Scroll, parallax, sticky headers, Swiper/Slick/Owl carousels, and Lottie JSONs. |
+| **Visual Blueprints & Motion** | `wpreplica-blueprint` saves viewport-clamped `.wpreplica/refs/<slug>-{desktop,tablet,mobile}.png` reference screenshots plus computed DOM geometry blueprints (Header/Footer templates, wave/shape dividers, sliders + initial active slide, videos, absolute hotspots); `wpreplica-motion` extracts `:root`/Elementor CSS vars, `@keyframes`, transitions, GSAP/ScrollTrigger, AOS/WOW, Swiper/Slick/Owl, Lenis, and Lottie telemetry. |
 
 ---
 
@@ -227,16 +227,26 @@ wpreplica-ftp triage --env .wpreplica/.env.local --out .wpreplica/manifests/tria
 # Safely parse wp-config.php (redacts secrets and writes DB credentials directly to .env.local)
 wpreplica-wpconfig --input .wpreplica/tmp/wp-config.php --out .wpreplica/manifests/wp-config-sanitized.json --sync-db-env .wpreplica/.env.local
 
-# Extract normalized JSON manifests + routes.json from a WordPress/WooCommerce SQL dump (.sql or .sql.gz)
-wpreplica-sql --input .wpreplica/dumps/source.sql --prefix wp_ --out .wpreplica/manifests
+# Extract normalized JSON manifests + Polylang/WPML translations + real permalinks + builder CSS assets
+wpreplica-sql --input .wpreplica/dumps/source.sql --prefix wp_ --css-dir .wpreplica/source/elementor-css --out .wpreplica/manifests
+
+# Reconcile an older SQL snapshot against live WP REST API & <head> SEO/hreflang/JSON-LD
+wpreplica-rest-sync --url https://example.com --sql-manifests .wpreplica/manifests --out .wpreplica/manifests
+
+# Capture viewport-clamped reference screenshots & computed DOM geometry blueprints (Phase 3)
+wpreplica-blueprint --url https://example.com --routes .wpreplica/manifests/routes.json --refs-out .wpreplica/refs --out .wpreplica/manifests
 
 # Capture live computed CSS design tokens and animation telemetry
 wpreplica-motion --url https://example.com --routes .wpreplica/manifests/routes.json --out .wpreplica/manifests
 
-# Run the Adversarial Browser QA Judge (Live WP vs Localhost across 3 viewports)
-wpreplica-judge --live https://example.com --local http://localhost:3000 --routes .wpreplica/manifests/routes.json --out .wpreplica/reports/phase-5 --verdict-out .wpreplica/reports/phase-5-verdict.json --phase 5
+# Run the Adversarial QA Judge (visual parity OR deterministic auth/seo/forms/admin modes)
+wpreplica-judge --mode visual --live https://example.com --local http://localhost:3000 --routes .wpreplica/manifests/routes.json --out .wpreplica/reports/phase-5 --verdict-out .wpreplica/reports/phase-5-verdict.json --phase 5
+wpreplica-judge --mode auth  --local http://localhost:3000 --test-email user@example.test --test-password secret --phase 4 --verdict-out .wpreplica/reports/phase-4-verdict.json
+wpreplica-judge --mode seo   --local http://localhost:3000 --live https://example.com --redirects-file .wpreplica/manifests/redirects.json --phase 6 --verdict-out .wpreplica/reports/phase-6-verdict.json
+wpreplica-judge --mode forms --local http://localhost:3000 --form-path /api/forms/contact --honeypot-field website --smtp-capture-file .wpreplica/tmp/mail-capture.jsonl --phase 7 --verdict-out .wpreplica/reports/phase-7-verdict.json
+wpreplica-judge --mode admin --local http://localhost:3000 --admin-email admin@example.test --admin-password secret --crud-path /api/admin/products --upload-path /api/admin/upload --phase 8 --verdict-out .wpreplica/reports/phase-8-verdict.json
 
-# Manage atomic phased state & Judge gates
+# Manage atomic phased state, evidence, & Judge gates
 wpreplica-state status
 ```
 
