@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# WPReplica Runtime State, Secrets & Dumps (NEVER COMMIT)
+.wpreplica/
+.env
+.env.*
+!.env.example
+*.sql
+*.sql.gz
+*.wpress
+
+# Local Test & Judge Artifacts
+tmp/
+.tmp/
+playwright-report/
+test-results/
+coverage/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

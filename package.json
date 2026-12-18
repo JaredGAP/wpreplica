@@ -1,0 +1,46 @@
+{
+  "name": "wpreplica",
+  "version": "1.0.0",
+  "description": "Autonomous multi-agent WordPress-to-Code cloning suite with read-only FTP/DB forensics, WooCommerce + Admin Panel generation, animation extraction, and an adversarial browser QA judge.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "wpreplica-ftp": "./scripts/ftp-inspector.mjs",
+    "wpreplica-wpconfig": "./scripts/wp-config-parser.mjs",
+    "wpreplica-sql": "./scripts/wp-sql-extractor.mjs",
+    "wpreplica-motion": "./scripts/motion-token-extractor.mjs",
+    "wpreplica-judge": "./scripts/judge-parity.mjs",
+    "wpreplica-install": "./scripts/install-plugin.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "install:antigravity": "node scripts/install-plugin.mjs",
+    "verify:manifest": "node --test tests/plugin-manifest.test.mjs"
+  },
+  "keywords": [
+    "wordpress",
+    "woocommerce",
+    "migration",
+    "cloning",
+    "ai-agents",
+    "antigravity-plugin",
+    "agent-skills",
+    "playwright",
+    "visual-regression",
+    "nextjs",
+    "astro",
+    "ftp"
+  ],
+  "dependencies": {
+    "basic-ftp": "^6.2.6",
+    "pixelmatch": "^6.0.0",
+    "pngjs": "^7.0.0",
+    "ssh2-sftp-client": "^11.0.0"
+  },
+  "optionalDependencies": {
+    "playwright": "^1.50.0"
+  }
+}

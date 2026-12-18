@@ -1,0 +1,21 @@
+{
+  "name": "wpreplica",
+  "displayName": "WPReplica",
+  "version": "1.0.0",
+  "description": "Autonomous multi-agent WordPress-to-Code cloning suite: read-only FTP/SFTP & DB forensics, media, news, users, forms & SMTP, WooCommerce + Admin Panel, animations, and an adversarial browser QA judge.",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Clone my WordPress site into modern code using FTP and verify every phase in a local browser",
+    "Audit my WordPress site via read-only FTP and create a phased migration blueprint",
+    "Migrate my WooCommerce store and build a full product & CMS admin panel with parity checks"
+  ],
+  "author": {
+    "name": "JaredGAP",
+    "url": "https://github.com/JaredGAP"
+  },
+  "homepage": "https://github.com/JaredGAP/wpreplica",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JaredGAP/wpreplica"
+  }
+}

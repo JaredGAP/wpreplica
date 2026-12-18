@@ -1,0 +1,41 @@
+# WordPress Password Migration & Dual-Hash Upgrade Strategy
+
+WordPress uses two main password hash formats depending on core version:
+
+1. **Legacy WordPress `phpass` (Portable MD5 stretched hash)**:
+   - Prefix: `$P$B...` (or `$H$B...`)
+   - Length: 34 characters (`$P$` + 1 char iteration log2 count + 8 char salt + 22 char encoded hash using `./0-9A-Za-z` alphabet).
+2. **Modern WordPress 6.8+ `bcrypt` (HMAC-SHA384 pre-hashed)**:
+   - Prefix: `$wp$2y$...`
+   - WordPress strips `$wp`, pre-hashes the plaintext password with `base64(hmac_sha384(password, "wp-sha384"))`, and verifies against standard `$2y$` bcrypt.
+
+## Strategy A — Seamless Transparent Dual-Hash Upgrade (Recommended Default)
+
+Allows every existing WordPress administrator, editor, and WooCommerce customer to log in with their **exact existing password** with zero disruption, while silently upgrading their stored hash to modern **Argon2id** (or bcrypt) on first login.
+
+### Database Columns on `users` Table
+```sql
+password_hash      TEXT,          -- Current active hash
+password_algo      TEXT NOT NULL, -- 'argon2id' | 'bcrypt' | 'wp_phpass' | 'wp_bcrypt' | 'reset_required'
+```
+
+### Login Verification Flow
+1. Fetch user by `email` or `username`.
+2. Branch on `user.password_algo`:
+   - `'argon2id'` / `'bcrypt'`: verify directly with modern verifier (`argon2.verify` / `bcryptjs.compare`).
+   - `'wp_phpass'`: verify with constant-time portable `phpass` verifier (`MD5(salt + password)` iterated `1 << countLog2` times).
+   - `'wp_bcrypt'`: compute `Buffer.from(crypto.createHmac('sha384', 'wp-sha384').update(password).digest('base64'))` and verify against `hash.replace(/^\$wp/, '')`.
+   - `'reset_required'`: reject login and prompt user to click "Send password reset link".
+3. **Automatic Transparent Upgrade**: Immediately upon a valid legacy match (`wp_phpass` or `wp_bcrypt`), compute a fresh `argon2id` hash of the verified password, update `password_hash` and `password_algo = 'argon2id'` atomically, and issue the session token.
+
+## Strategy B — Forced Password Reset Flow
+
+Use when the user chooses maximum simplicity or when the SQL dump was unavailable (WP REST/WXR fallback):
+1. Import all users with `password_hash = null` and `password_algo = 'reset_required'`.
+2. Show a clear banner on `/login` for migrated customers: *"We upgraded our platform—enter your email to set a new password in seconds."*
+3. Generate single-use, 30-minute expiring SHA-256-hashed reset tokens and send them via the migrated SMTP service.
+
+## Security Non-Negotiables
+- Always apply constant-time string comparisons (`crypto.timingSafeEqual`).
+- Rate-limit login & password-reset endpoints per IP and per account.
+- Never log plaintext passwords or legacy hashes.
