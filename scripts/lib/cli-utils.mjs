@@ -30,6 +30,8 @@ export const DEFAULT_OVERLAY_SELECTORS = Object.freeze([
   '#moove_gdpr_cookie_info_bar',
   '.cc-window',
   '.borlabs-cookie',
+  '.mk-body-loader-overlay',
+  '.mk-page-preloader',
   '.wp-preloader',
   '.preloader'
 ]);

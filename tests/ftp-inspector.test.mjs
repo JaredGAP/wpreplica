@@ -12,7 +12,9 @@ import {
   classifyWordPressPlugins,
   parseThemeStyleHeader,
   extractPhpTemplateAssetRefs,
-  loadEnvFile
+  loadEnvFile,
+  parseArgs,
+  syncMedia
 } from '../scripts/ftp-inspector.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -129,4 +131,70 @@ test('extractPhpTemplateAssetRefs detects cross-theme assets, uploads, and root 
   assert.ok(classified.detected.pageBuilders.includes('waspthemes-yellow-pencil'));
   assert.ok(classified.detected.pageBuilders.includes('theme:betheme'));
   assert.ok(classified.detected.i18n.includes('polylang'));
+});
+
+test('syncMedia honors --max-file-mb and emits heavy-media-skipped.json for oversized uploads and root media', async () => {
+  const parsed = parseArgs(['node', 'ftp-inspector.mjs', 'sync-media', '--dest', './out', '--max-file-mb', '10']);
+  assert.equal(parsed.maxFileMb, 10);
+  assert.throws(() => parseArgs(['node', 'ftp-inspector.mjs', 'sync-media', '--dest', './out', '--max-file-mb', '0']), /positive number/);
+  assert.throws(() => parseArgs(['node', 'ftp-inspector.mjs', 'sync-media', '--dest', './out', '--max-file-mb', '-5']), /positive number/);
+  assert.throws(() => parseArgs(['node', 'ftp-inspector.mjs', 'sync-media', '--dest', './out', '--max-file-mb', 'abc']), /positive number/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wpreplica-heavy-media-'));
+  const destDir = path.join(tmpDir, 'uploads');
+  const manifestsDir = path.join(tmpDir, 'manifests');
+  fs.mkdirSync(manifestsDir, { recursive: true });
+  const manifestPath = path.join(manifestsDir, 'media-manifest.json');
+  fs.writeFileSync(manifestPath, JSON.stringify({ referencedThumbnails: [], cssReferencedAssets: [] }));
+
+  const downloaded = [];
+  const fakeClient = {
+    async list(remoteDir) {
+      if (remoteDir === '/httpdocs/wp-content/uploads') {
+        return [
+          { name: 'small.webp', isDirectory: false, isSymbolicLink: false, size: 512 * 1024 },
+          { name: 'giant-catalog.pdf', isDirectory: false, isSymbolicLink: false, size: 150 * 1024 * 1024 }
+        ];
+      }
+      if (remoteDir === '/httpdocs') {
+        return [
+          { name: 'huge-promo.mp4', isDirectory: false, isSymbolicLink: false, size: 80 * 1024 * 1024 },
+          { name: 'brochure.pdf', isDirectory: false, isSymbolicLink: false, size: 2 * 1024 * 1024 }
+        ];
+      }
+      return [];
+    },
+    async downloadToFile(remoteFile, localFile) {
+      downloaded.push(remoteFile);
+      fs.mkdirSync(path.dirname(localFile), { recursive: true });
+      fs.writeFileSync(localFile, 'ok');
+    }
+  };
+
+  try {
+    const res = await syncMedia({
+      client: fakeClient,
+      root: '/httpdocs',
+      dest: destDir,
+      manifestPath,
+      includeRootMedia: true,
+      maxFileMb: 25
+    });
+
+    assert.deepEqual(downloaded, ['/httpdocs/wp-content/uploads/small.webp', '/httpdocs/brochure.pdf']);
+    assert.equal(res.stats.downloaded, 1);
+    assert.equal(res.stats.rootMediaDownloaded, 1);
+    assert.equal(res.stats.skippedHeavyFiles, 2);
+
+    const heavyPath = path.join(manifestsDir, 'heavy-media-skipped.json');
+    assert.equal(res.heavyMediaManifest, heavyPath);
+    const heavy = JSON.parse(fs.readFileSync(heavyPath, 'utf8'));
+    assert.equal(heavy.totalSkipped, 2);
+    assert.equal(heavy.items[0].relativePath, 'giant-catalog.pdf');
+    assert.equal(heavy.items[0].sizeBytes, 150 * 1024 * 1024);
+    assert.match(heavy.items[0].suggestion, /S3\/Cloudflare R2|static volume/i);
+    assert.equal(heavy.items[1].relativePath, '_root-media/huge-promo.mp4');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

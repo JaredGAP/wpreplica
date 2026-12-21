@@ -191,20 +191,49 @@ function fontsMatch(liveStack, localStack, liveLoadedFonts = null, localLoadedFo
   return true;
 }
 
+function validateSimilarityThreshold(val, label) {
+  if (!Number.isFinite(val) || val < 0 || val > 100) {
+    throw new RangeError(`Invalid ${label} threshold: ${val} (must be between 0 and 100)`);
+  }
+  return val;
+}
+
 /**
  * Evaluates quantitative metrics against WPReplica's binding Judge rubric (visual mode).
  * Never returns PASS on empty results or NaN threshold.
  */
 export function evaluateParityRubric(
   results,
-  { minSimilarity = 95.0, phase = null, batchId = null, cycle = 1 } = {}
+  {
+    minSimilarity = 95.0,
+    minSimilarityByViewport = null,
+    minSimilarityDesktop = null,
+    minSimilarityTablet = null,
+    minSimilarityMobile = null,
+    phase = null,
+    batchId = null,
+    cycle = 1
+  } = {}
 ) {
-  if (!Number.isFinite(minSimilarity) || minSimilarity < 0 || minSimilarity > 100) {
-    throw new RangeError(`Invalid minSimilarity threshold: ${minSimilarity} (must be between 0 and 100)`);
-  }
+  validateSimilarityThreshold(minSimilarity, 'minSimilarity');
+  const rawDesktop = minSimilarityByViewport?.desktop ?? minSimilarityDesktop;
+  const rawTablet = minSimilarityByViewport?.tablet ?? minSimilarityTablet;
+  const rawMobile = minSimilarityByViewport?.mobile ?? minSimilarityMobile;
+  const viewportThresholds = {
+    desktop: rawDesktop !== null && rawDesktop !== undefined
+      ? validateSimilarityThreshold(rawDesktop, 'minSimilarityDesktop')
+      : minSimilarity,
+    tablet: rawTablet !== null && rawTablet !== undefined
+      ? validateSimilarityThreshold(rawTablet, 'minSimilarityTablet')
+      : minSimilarity,
+    mobile: rawMobile !== null && rawMobile !== undefined
+      ? validateSimilarityThreshold(rawMobile, 'minSimilarityMobile')
+      : minSimilarity
+  };
 
   const defects = [];
   const warnings = [];
+  const advisories = [];
   let defectCounter = 1;
   const nextId = () => `DEF-${phase ?? 'X'}-${String(defectCounter++).padStart(3, '0')}`;
 
@@ -227,14 +256,24 @@ export function evaluateParityRubric(
   let totalBrokenAssets = 0;
   let maxOverflowPx = 0;
   let maxMobileOverflowPx = 0;
+  let maxHeightDeltaPx = 0;
   let maxLiveOverflowPx = 0;
+  let liveOverflowWarningsCount = 0;
+  let liveBrokenImagesWarningsCount = 0;
+  let liveRuntimeErrorsWarningsCount = 0;
+  let verticalShiftWarningsCount = 0;
   const routesSet = new Set();
 
   for (const r of results || []) {
     routesSet.add(r.route);
     const sim = Number.isFinite(r.similarityPercent) ? r.similarityPercent : 0;
+    const heightDelta = Number.isFinite(r.heightDeltaPx) ? r.heightDeltaPx : 0;
+    const requiredSim = Object.hasOwn(viewportThresholds, r.viewport) ? viewportThresholds[r.viewport] : minSimilarity;
     if (sim < minObservedSimilarity) {
       minObservedSimilarity = sim;
+    }
+    if (heightDelta > maxHeightDeltaPx) {
+      maxHeightDeltaPx = heightDelta;
     }
 
     const consoleErrs = r.localAudit?.consoleErrors || [];
@@ -251,6 +290,7 @@ export function evaluateParityRubric(
 
     if (liveOverflow > 0) {
       if (liveOverflow > maxLiveOverflowPx) maxLiveOverflowPx = liveOverflow;
+      liveOverflowWarningsCount += 1;
       warnings.push({
         type: 'live-site-horizontal-overflow',
         route: r.route,
@@ -262,6 +302,40 @@ export function evaluateParityRubric(
 
     const consoleCount = consoleErrs.length + pageErrs.length;
     const brokenCount = brokenImgs.length + httpFails.length + failedReqs.length;
+    const liveBrokenImgs = r.liveAudit?.brokenImages || [];
+    const liveConsoleErrs = r.liveAudit?.consoleErrors || [];
+    const livePageErrs = r.liveAudit?.pageErrors || [];
+    const liveConsoleCount = liveConsoleErrs.length + livePageErrs.length;
+
+    if (liveBrokenImgs.length > 0 && brokenImgs.length === 0) {
+      liveBrokenImagesWarningsCount += 1;
+      const note = `Live site reported ${liveBrokenImgs.length} broken image(s) while local clone had 0; pixelmatch score may be skewed downward by broken live assets.`;
+      warnings.push({
+        type: 'live-site-broken-images',
+        route: r.route,
+        viewport: r.viewport,
+        liveBrokenImagesCount: liveBrokenImgs.length,
+        liveBrokenImages: liveBrokenImgs.slice(0, 10),
+        note
+      });
+      advisories.push(`${r.route} (${r.viewport}): ${note}`);
+    }
+
+    if (liveConsoleCount > 0 && consoleCount === 0) {
+      liveRuntimeErrorsWarningsCount += 1;
+      const note = `Live site reported ${liveConsoleErrs.length} console error(s) and ${livePageErrs.length} page error(s) while local clone had 0; inspect whether live runtime errors disrupted layout or widgets.`;
+      warnings.push({
+        type: 'live-site-runtime-errors',
+        route: r.route,
+        viewport: r.viewport,
+        liveConsoleErrorsCount: liveConsoleErrs.length,
+        livePageErrorsCount: livePageErrs.length,
+        liveConsoleErrors: liveConsoleErrs.slice(0, 5),
+        livePageErrors: livePageErrs.slice(0, 5),
+        note
+      });
+      advisories.push(`${r.route} (${r.viewport}): ${note}`);
+    }
 
     totalConsoleErrors += consoleCount;
     totalBrokenAssets += brokenCount;
@@ -303,7 +377,7 @@ export function evaluateParityRubric(
       });
     }
 
-    if (!Number.isFinite(r.similarityPercent) || sim < minSimilarity) {
+    if (!Number.isFinite(r.similarityPercent) || sim < requiredSim) {
       defects.push({
         id: nextId(),
         severity: 'high',
@@ -311,14 +385,32 @@ export function evaluateParityRubric(
         route: r.route,
         viewport: r.viewport,
         category: 'visual-parity',
-        description: `Visual similarity ${Number.isFinite(r.similarityPercent) ? `${sim}%` : 'NaN'} is below required threshold ${minSimilarity}% (height delta: ${r.heightDeltaPx ?? 0}px).`,
+        description: `Visual similarity ${Number.isFinite(r.similarityPercent) ? `${sim}%` : 'NaN'} is below required threshold ${requiredSim}% (height delta: ${heightDelta}px).`,
         evidence: {
+          similarityPercent: Number.isFinite(r.similarityPercent) ? sim : null,
+          requiredSimilarity: requiredSim,
+          heightDeltaPx: heightDelta,
           liveScreenshot: r.screenshots?.live || null,
           localScreenshot: r.screenshots?.local || null,
           diffScreenshot: r.screenshots?.diff || null
         },
         remediation: 'Inspect diff screenshot and align layout spacing, sections, typography, and colors against the live WordPress site.'
       });
+
+      if (Number.isFinite(r.similarityPercent) && heightDelta > 0 && heightDelta <= 250) {
+        verticalShiftWarningsCount += 1;
+        const note = `Small height delta of ${heightDelta}px may explain the pixelmatch drop (${sim}% vs ${requiredSim}%) via vertical offset across lower sections.`;
+        warnings.push({
+          type: 'vertical-shift-pixelmatch-drop',
+          route: r.route,
+          viewport: r.viewport,
+          similarityPercent: sim,
+          requiredSimilarity: requiredSim,
+          heightDeltaPx: heightDelta,
+          note
+        });
+        advisories.push(`${r.route} (${r.viewport}): ${note}`);
+      }
     }
 
     if (overflow > 0) {
@@ -400,12 +492,19 @@ export function evaluateParityRubric(
       checksExecuted: (results || []).length,
       minVisualSimilarity: (results || []).length > 0 ? minObservedSimilarity : 0,
       requiredVisualSimilarity: minSimilarity,
+      requiredVisualSimilarityByViewport: viewportThresholds,
       consoleErrors: totalConsoleErrors,
       brokenAssets: totalBrokenAssets,
       maxOverflowPx,
       maxMobileOverflowPx,
+      maxHeightDeltaPx,
       maxLiveSiteHorizontalOverflowPx: maxLiveOverflowPx,
-      liveSiteOverflowWarningsCount: warnings.length
+      liveSiteOverflowWarningsCount: liveOverflowWarningsCount,
+      liveSiteBrokenImagesWarningsCount: liveBrokenImagesWarningsCount,
+      liveSiteRuntimeErrorsWarningsCount: liveRuntimeErrorsWarningsCount,
+      verticalShiftWarningsCount,
+      warningsCount: warnings.length,
+      advisories
     },
     warnings,
     defects
@@ -732,6 +831,44 @@ export async function runAuthMode({
   return buildFunctionalVerdict({ mode: 'auth', phase, batchId, cycle, checks, defects });
 }
 
+const SYNTHETIC_QUERY_REDIRECT_RE = /^\/?\?(?:page_id|p)=\d+/i;
+
+/**
+ * Selects a balanced mix of redirects for `--mode seo` audits:
+ * prioritizes explicit non-query rules (up to 70% of `maxRedirects`), fills remaining
+ * slots with synthetic `/?page_id=` / `/?p=` rules, and backfills any unused slots
+ * with remaining explicit rules.
+ */
+export function selectRedirectsForSeoAudit(rawRedirects, maxRedirects = 25) {
+  const eligible = (Array.isArray(rawRedirects) ? rawRedirects : [])
+    .filter((r) => r && r.from && r.to && !r.regex && (!r.actionType || r.actionType === 'url'));
+
+  const explicitRules = [];
+  const syntheticRules = [];
+  for (const r of eligible) {
+    if (SYNTHETIC_QUERY_REDIRECT_RE.test(String(r.from).trim())) {
+      syntheticRules.push(r);
+    } else {
+      explicitRules.push(r);
+    }
+  }
+
+  if (eligible.length <= maxRedirects) {
+    return [...explicitRules, ...syntheticRules];
+  }
+
+  const explicitQuota = Math.max(1, Math.floor(maxRedirects * 0.7));
+  const explicitChosen = explicitRules.slice(0, explicitQuota);
+  const syntheticChosen = syntheticRules.slice(0, Math.max(0, maxRedirects - explicitChosen.length));
+
+  if (explicitChosen.length + syntheticChosen.length < maxRedirects) {
+    const remaining = maxRedirects - (explicitChosen.length + syntheticChosen.length);
+    explicitChosen.push(...explicitRules.slice(explicitChosen.length, explicitChosen.length + remaining));
+  }
+
+  return [...explicitChosen, ...syntheticChosen];
+}
+
 /**
  * Phase 6 Deterministic SEO, 301 Redirects, Sitemap & Search QA (`--mode seo`).
  */
@@ -782,17 +919,21 @@ export async function runSeoMode({
     }));
   }
 
-  // 3. 301/308 Redirects parity
+  // 3. 301/308 Redirects parity (balanced mix: explicit business rules up to 70%, then /?page_id= / /?p=)
+  let redirectsSelected = 0;
+  let explicitRedirectsTested = 0;
+  let syntheticRedirectsTested = 0;
   if (redirectsFile) {
     if (!fs.existsSync(redirectsFile)) {
       throw new Error(`Redirects file not found: ${redirectsFile}`);
     }
     const rawRedirects = JSON.parse(fs.readFileSync(redirectsFile, 'utf8'));
-    const testable = (Array.isArray(rawRedirects) ? rawRedirects : [])
-      .filter((r) => r && r.from && r.to && !r.regex && (!r.actionType || r.actionType === 'url'))
-      .slice(0, maxRedirects);
+    const testable = selectRedirectsForSeoAudit(rawRedirects, maxRedirects);
+    redirectsSelected = testable.length;
 
     for (const redir of testable) {
+      if (SYNTHETIC_QUERY_REDIRECT_RE.test(String(redir.from).trim())) syntheticRedirectsTested += 1;
+      else explicitRedirectsTested += 1;
       const fromPath = redir.from.startsWith('/') ? redir.from : `/${redir.from}`;
       const res = await fetch(`${base}${fromPath}`, { redirect: 'manual' });
       const loc = res.headers.get('location') || '';
@@ -880,7 +1021,19 @@ export async function runSeoMode({
     }
   }
 
-  return buildFunctionalVerdict({ mode: 'seo', phase, batchId, cycle, checks, defects });
+  return buildFunctionalVerdict({
+    mode: 'seo',
+    phase,
+    batchId,
+    cycle,
+    checks,
+    defects,
+    extraSummary: {
+      redirectsSelected,
+      explicitRedirectsTested,
+      syntheticRedirectsTested
+    }
+  });
 }
 
 async function countSmtpCapturedMessages({ smtpCaptureUrl, smtpCaptureFile }) {
@@ -1174,11 +1327,22 @@ export async function runAdminMode({
   return buildFunctionalVerdict({ mode: 'admin', phase, batchId, cycle, checks, defects });
 }
 
+function parseSimilarityArg(argv, i, flagName) {
+  const val = Number.parseFloat(requireFlagValue(argv, i, flagName));
+  if (!Number.isFinite(val) || val < 0 || val > 100) {
+    throw new Error(`${flagName} must be a number between 0 and 100, got "${argv[i + 1]}"`);
+  }
+  return val;
+}
+
 export function parseArgs(argv) {
   const args = {
     mode: 'visual',
     routes: [],
     minSimilarity: 95.0,
+    minSimilarityDesktop: null,
+    minSimilarityTablet: null,
+    minSimilarityMobile: null,
     maskSelectors: [],
     dismissOverlays: true,
     out: '.wpreplica/reports/parity',
@@ -1200,11 +1364,16 @@ export function parseArgs(argv) {
     else if (a === '--batch') { args.batchId = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--cycle') { args.cycle = parseStrictInt(requireFlagValue(argv, i, a), '--cycle', { min: 1, max: 99 }); i += 1; }
     else if (a === '--min-similarity') {
-      const val = Number.parseFloat(requireFlagValue(argv, i, a));
-      if (!Number.isFinite(val) || val < 0 || val > 100) {
-        throw new Error(`--min-similarity must be a number between 0 and 100, got "${argv[i + 1]}"`);
-      }
-      args.minSimilarity = val;
+      args.minSimilarity = parseSimilarityArg(argv, i, a);
+      i += 1;
+    } else if (a === '--min-similarity-desktop') {
+      args.minSimilarityDesktop = parseSimilarityArg(argv, i, a);
+      i += 1;
+    } else if (a === '--min-similarity-tablet') {
+      args.minSimilarityTablet = parseSimilarityArg(argv, i, a);
+      i += 1;
+    } else if (a === '--min-similarity-mobile') {
+      args.minSimilarityMobile = parseSimilarityArg(argv, i, a);
       i += 1;
     } else if (a === '--mask-selectors' || a === '--hide-selectors') {
       args.maskSelectors.push(...requireFlagValue(argv, i, a).split(',').map((s) => s.trim()).filter(Boolean));
@@ -1265,7 +1434,7 @@ async function main() {
       'WPReplica Adversarial QA Judge Runner (wpreplica-judge)',
       '',
       'Usage:',
-      '  Visual (default): wpreplica-judge --mode visual --live https://example.com --local http://localhost:3000 [--routes routes.json | --route /] [--out dir] [--verdict-out verdict.json] [--phase 5] [--min-similarity 95] [--mask-selectors ".banner"] [--no-dismiss-overlays]',
+      '  Visual (default): wpreplica-judge --mode visual --live https://example.com --local http://localhost:3000 [--routes routes.json | --route /] [--out dir] [--verdict-out verdict.json] [--phase 5] [--min-similarity 95] [--min-similarity-desktop N] [--min-similarity-tablet N] [--min-similarity-mobile N] [--mask-selectors ".banner"] [--no-dismiss-overlays]',
       '  Auth (Phase 4):   wpreplica-judge --mode auth --local http://localhost:3000 --test-email u@example.com --test-password secret [--login-path /api/auth/login] [--me-path /api/auth/me] --phase 4 --verdict-out verdict.json',
       '  SEO (Phase 6):    wpreplica-judge --mode seo --local http://localhost:3000 [--live https://example.com] [--redirects-file .wpreplica/manifests/redirects.json] [--routes routes.json] [--search-path "/api/search?q=test"] --phase 6 --verdict-out verdict.json',
       '  Forms (Phase 7):  wpreplica-judge --mode forms --local http://localhost:3000 [--form-path /api/forms/contact] [--honeypot-field website] [--smtp-capture-url http://localhost:8025/api/v1/messages | --smtp-capture-file sink.jsonl] --phase 7 --verdict-out verdict.json',
@@ -1402,6 +1571,11 @@ async function main() {
 
   const evaluation = evaluateParityRubric(routeResults, {
     minSimilarity: args.minSimilarity,
+    minSimilarityByViewport: {
+      desktop: args.minSimilarityDesktop,
+      tablet: args.minSimilarityTablet,
+      mobile: args.minSimilarityMobile
+    },
     phase: args.phase,
     batchId: args.batchId,
     cycle: args.cycle

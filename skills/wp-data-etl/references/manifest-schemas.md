@@ -55,7 +55,7 @@ Use these exact key contracts when writing Phase 4 ETL scripts, Phase 5 UI data 
   }
 ]
 ```
-> **Mapping note**: Keys are strictly `from`, `to`, `status` (NOT `source_url` / `target_url` / `code`).
+> **Mapping note**: Keys are strictly `from`, `to`, `status` (NOT `source_url` / `target_url` / `code`). Explicit plugin rules (`redirection-plugin`, `yoast-premium`, `rank-math`) are emitted **before** synthetic `/?page_id=` / `/?p=` fallback rules.
 
 ## `users.json` (emitted by `wpreplica-sql`, `0o600` when `--include-password-hashes` is passed)
 ```json
@@ -119,3 +119,8 @@ Use these exact key contracts when writing Phase 4 ETL scripts, Phase 5 UI data 
 ## `blueprints/<slug>.json` & `layout-blueprints.json` (emitted by `wpreplica-blueprint`)
 - `layout-blueprints.json`: index listing `route`, `slug`, `blueprintFile`, `screenshots.{desktop,tablet,mobile}`, `desktopSections`, `headerTemplateSource`, `footerTemplateSource`, `liveHorizontalOverflowPx`.
 - `blueprints/<slug>.json`: per-viewport (`desktop`, `tablet`, `mobile`) computed tree containing `header`, `footer`, `sections[]` (`boundingBox`, `layout`, `surface`, `shapeDividers`, `interactiveWidgets.{sliders,videos,absoluteHotspots}`, `elements[]` with computed typography & post-lazy-load `currentSrc` images).
+
+## Optional v1.4.0 Manifests & Extensions
+- **`seo.json`**: Merges Yoast, RankMath, and All in One SEO v4+ (`wp_aioseo_posts`: `title`, `description`, `canonical`, `ogTitle`, `ogDescription`, `ogImage`, `ogObjectType`, `schema`).
+- **`plugin-extras.json`** *(emitted by `wpreplica-sql` only when present in dump)*: Clean secret-scrubbed inventory for `revslider` (`sliders` with ordered `slides`, plus `css`), `codeSnippets` (active `wp_snippets` rows only), and `cookieYes` (`banners`, `categories`).
+- **`heavy-media-skipped.json`** *(emitted by `wpreplica-ftp sync-media --max-file-mb <N>` when oversized files are skipped)*: Lists `remotePath`, `relativePath`, `sizeBytes`, `sizeMB`, and S3/R2/static-volume hosting `suggestion`.

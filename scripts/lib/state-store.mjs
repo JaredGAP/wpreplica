@@ -72,6 +72,77 @@ function resolveContainedReportPath(workspaceRoot, reportPath) {
   return realCandidate;
 }
 
+function resolveContainedOutputPath(workspaceRoot, targetPath) {
+  const rootAbs = fs.existsSync(workspaceRoot) ? fs.realpathSync(path.resolve(workspaceRoot)) : path.resolve(workspaceRoot);
+  const candidate = path.isAbsolute(targetPath)
+    ? path.resolve(targetPath)
+    : path.resolve(rootAbs, targetPath);
+  const relLexical = path.relative(rootAbs, candidate);
+  if (relLexical.startsWith('..') || path.isAbsolute(relLexical)) {
+    throw new Error(`Output report path must stay inside workspace root: ${targetPath}`);
+  }
+  let ancestor = path.dirname(candidate);
+  while (!fs.existsSync(ancestor)) {
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) break;
+    ancestor = parent;
+  }
+  if (fs.existsSync(ancestor)) {
+    const realAncestor = fs.realpathSync(ancestor);
+    const relAncestor = path.relative(rootAbs, realAncestor);
+    if (relAncestor.startsWith('..') || path.isAbsolute(relAncestor)) {
+      throw new Error(`Output report path symlink escapes workspace root: ${targetPath}`);
+    }
+  }
+  return candidate;
+}
+
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function defaultSleepSync(delayMs) {
+  if (delayMs > 0) {
+    Atomics.wait(SLEEP_BUFFER, 0, 0, delayMs);
+  }
+}
+
+export function renameWithRetrySync(
+  tempPath,
+  targetPath,
+  { renameSync = fs.renameSync, maxAttempts = 5, baseDelayMs = 50, sleepSync = defaultSleepSync } = {}
+) {
+  const attempts = Math.max(1, maxAttempts);
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      renameSync(tempPath, targetPath);
+      return;
+    } catch (err) {
+      const transient = err && (err.code === 'EPERM' || err.code === 'EBUSY');
+      if (!transient || attempt === attempts) {
+        throw err;
+      }
+      const delay = Math.min(200, baseDelayMs * attempt);
+      sleepSync(delay);
+    }
+  }
+}
+
+function writeJsonAtomicSync(filePath, payload, options = {}) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tempPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    renameWithRetrySync(tempPath, filePath, options);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+    } catch {
+      /* ignore cleanup error */
+    }
+    throw err;
+  }
+}
+
 export function createInitialState({ projectId, liveUrl }) {
   const now = new Date().toISOString();
   const phases = {};
@@ -107,23 +178,10 @@ export function loadState(statePath) {
   return JSON.parse(raw);
 }
 
-export function saveState(statePath, state) {
+export function saveState(statePath, state, options = {}) {
   assertNoRawSecrets(state);
   const next = { ...state, updatedAt: new Date().toISOString() };
-  const dir = path.dirname(statePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tempPath = `${statePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-  try {
-    fs.writeFileSync(tempPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-    fs.renameSync(tempPath, statePath);
-  } catch (err) {
-    try {
-      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-    } catch {
-      /* ignore cleanup error */
-    }
-    throw err;
-  }
+  writeJsonAtomicSync(statePath, next, options);
   return next;
 }
 
@@ -269,6 +327,147 @@ export function recordJudgeVerdict(state, phaseNum, { verdict, reportPath, reset
   return state;
 }
 
+export function aggregatePhaseBatches(state, phaseNum, { workspaceRoot = process.cwd(), outPath = null } = {}) {
+  const { num, phase } = getPhaseObject(state, phaseNum);
+  if (num < 4 || num > 9) {
+    throw new Error(`aggregate-batches supports phases 4 through 9 (got phase ${num}).`);
+  }
+  if (!Array.isArray(phase.batches) || phase.batches.length === 0) {
+    throw new Error(`Phase ${num} (${phase.name}) has no registered batches to aggregate.`);
+  }
+  const incomplete = phase.batches.filter((b) => b.status !== 'done' || b.judgeVerdict !== 'PASS');
+  if (incomplete.length > 0) {
+    throw new Error(
+      `Phase ${num} (${phase.name}) cannot aggregate batches while incomplete: ${incomplete.map((b) => `${b.id}(${b.status}/${b.judgeVerdict ?? 'none'})`).join(', ')}`
+    );
+  }
+
+  let totalChecksExecuted = 0;
+  let totalRoutesChecked = 0;
+  let minVisualSimilarity = null;
+  let requiredVisualSimilarity = null;
+  let totalConsoleErrors = 0;
+  let totalBrokenAssets = 0;
+  let maxOverflowPx = 0;
+  let maxMobileOverflowPx = 0;
+  let maxHeightDeltaPx = 0;
+  let maxLiveSiteHorizontalOverflowPx = 0;
+  const warnings = [];
+  const advisories = [];
+  const modes = new Set();
+  const batchSummaries = [];
+
+  for (const batch of phase.batches) {
+    if (!batch.verdictReport) {
+      throw new Error(`Batch "${batch.id}" in Phase ${num} is missing a verdictReport path.`);
+    }
+    const resolvedReport = resolveContainedReportPath(workspaceRoot, batch.verdictReport);
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(resolvedReport, 'utf8'));
+    } catch (err) {
+      throw new Error(`Corrupt JSON in batch verdict report ${resolvedReport}: ${err.message}`);
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error(`Batch verdict report ${resolvedReport} must contain a JSON object.`);
+    }
+    if (parsed.verdict !== 'PASS') {
+      throw new Error(`Batch "${batch.id}" report ${resolvedReport} does not contain verdict === "PASS".`);
+    }
+    if (parsed.phase === undefined || parsed.phase === null || Number(parsed.phase) !== num) {
+      throw new Error(`Batch "${batch.id}" report ${resolvedReport} must declare phase === ${num} (got ${JSON.stringify(parsed.phase)}).`);
+    }
+    const checks = parsed.summary?.checksExecuted;
+    if (typeof checks !== 'number' || !Number.isFinite(checks) || checks <= 0) {
+      throw new Error(`Batch "${batch.id}" report ${resolvedReport} must declare summary.checksExecuted > 0 (got ${JSON.stringify(checks)}).`);
+    }
+    if (Array.isArray(parsed.defects) && parsed.defects.length > 0) {
+      throw new Error(`Batch "${batch.id}" report ${resolvedReport} contains ${parsed.defects.length} defect(s) and cannot aggregate as PASS.`);
+    }
+
+    const s = parsed.summary || {};
+    totalChecksExecuted += checks;
+    if (Number.isFinite(s.routesChecked)) totalRoutesChecked += s.routesChecked;
+    else if (Array.isArray(batch.routes)) totalRoutesChecked += batch.routes.length;
+    if (Number.isFinite(s.minVisualSimilarity)) {
+      minVisualSimilarity = minVisualSimilarity === null ? s.minVisualSimilarity : Math.min(minVisualSimilarity, s.minVisualSimilarity);
+    }
+    if (Number.isFinite(s.requiredVisualSimilarity)) {
+      requiredVisualSimilarity = requiredVisualSimilarity === null
+        ? s.requiredVisualSimilarity
+        : Math.max(requiredVisualSimilarity, s.requiredVisualSimilarity);
+    }
+    if (Number.isFinite(s.consoleErrors)) totalConsoleErrors += s.consoleErrors;
+    if (Number.isFinite(s.brokenAssets)) totalBrokenAssets += s.brokenAssets;
+    if (Number.isFinite(s.maxOverflowPx)) maxOverflowPx = Math.max(maxOverflowPx, s.maxOverflowPx);
+    if (Number.isFinite(s.maxMobileOverflowPx)) maxMobileOverflowPx = Math.max(maxMobileOverflowPx, s.maxMobileOverflowPx);
+    if (Number.isFinite(s.maxHeightDeltaPx)) maxHeightDeltaPx = Math.max(maxHeightDeltaPx, s.maxHeightDeltaPx);
+    if (Number.isFinite(s.maxLiveSiteHorizontalOverflowPx)) {
+      maxLiveSiteHorizontalOverflowPx = Math.max(maxLiveSiteHorizontalOverflowPx, s.maxLiveSiteHorizontalOverflowPx);
+    }
+    if (Array.isArray(parsed.warnings)) {
+      for (const w of parsed.warnings) warnings.push({ batchId: batch.id, ...w });
+    }
+    if (Array.isArray(s.advisories)) {
+      for (const adv of s.advisories) advisories.push(`[${batch.id}] ${adv}`);
+    }
+    if (parsed.mode) modes.add(parsed.mode);
+
+    batchSummaries.push({
+      id: batch.id,
+      routes: Array.isArray(batch.routes) ? [...batch.routes] : [],
+      verdict: parsed.verdict,
+      report: batch.verdictReport,
+      checksExecuted: checks,
+      minVisualSimilarity: Number.isFinite(s.minVisualSimilarity) ? s.minVisualSimilarity : null
+    });
+  }
+
+  const aggregated = {
+    phase: num,
+    batchId: null,
+    cycle: Math.max(phase.judgeCycles || 0, 1),
+    mode: modes.size === 1 ? [...modes][0] : 'aggregated',
+    aggregatedFromBatches: true,
+    timestamp: new Date().toISOString(),
+    verdict: 'PASS',
+    summary: {
+      batchesAggregated: batchSummaries.length,
+      routesChecked: totalRoutesChecked,
+      checksExecuted: totalChecksExecuted,
+      ...(minVisualSimilarity !== null ? { minVisualSimilarity } : {}),
+      ...(requiredVisualSimilarity !== null ? { requiredVisualSimilarity } : {}),
+      consoleErrors: totalConsoleErrors,
+      brokenAssets: totalBrokenAssets,
+      maxOverflowPx,
+      maxMobileOverflowPx,
+      maxHeightDeltaPx,
+      maxLiveSiteHorizontalOverflowPx,
+      warningsCount: warnings.length,
+      advisories
+    },
+    batches: batchSummaries,
+    warnings,
+    defects: []
+  };
+
+  assertNoRawSecrets(aggregated);
+
+  const defaultOut = path.join(workspaceRoot, '.wpreplica', 'reports', `phase-${num}-verdict.json`);
+  const resolvedOutPath = resolveContainedOutputPath(workspaceRoot, outPath || defaultOut);
+  writeJsonAtomicSync(resolvedOutPath, aggregated);
+
+  const rootAbs = fs.existsSync(workspaceRoot) ? fs.realpathSync(path.resolve(workspaceRoot)) : path.resolve(workspaceRoot);
+  const relOut = path.relative(rootAbs, resolvedOutPath).replace(/\\/g, '/');
+  const storedReportPath = (!relOut.startsWith('..') && !path.isAbsolute(relOut)) ? relOut : resolvedOutPath;
+
+  phase.verdictReport = storedReportPath;
+  phase.judgeVerdict = 'PASS';
+  phase.judgeCycles = Math.max(phase.judgeCycles || 0, 1);
+
+  return { reportPath: resolvedOutPath, storedReportPath, report: aggregated };
+}
+
 export function completePhase(state, phaseNum, { workspaceRoot = process.cwd(), overrideReason = null } = {}) {
   const { num, phase } = getPhaseObject(state, phaseNum);
 
@@ -290,6 +489,10 @@ export function completePhase(state, phaseNum, { workspaceRoot = process.cwd(), 
         throw new Error(
           `Phase ${num} (${phase.name}) cannot be completed while batches remain incomplete: ${incomplete.map((b) => `${b.id}(${b.status})`).join(', ')}`
         );
+      }
+      // Consolidate passing batch reports automatically when no consolidated phase verdict exists yet
+      if (!phase.verdictReport || phase.judgeVerdict !== 'PASS') {
+        aggregatePhaseBatches(state, num, { workspaceRoot });
       }
     }
 

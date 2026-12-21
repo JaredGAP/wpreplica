@@ -16,7 +16,7 @@ Use this skill ONLY from **`wpreplica-judge`** (or when auditing a completed pha
 
 1. Check whether the local cloned app is already serving on the expected port (e.g., `http://localhost:3000`).
 2. If not running, launch the app server in the background and wait until TCP/HTTP `200` responds cleanly.
-   - **Windows / NAS / SMB Note**: Prefer `next build && next start` (production server) over `next dev` (Watchpack fails on SMB/UNC network shares) and run Node entrypoints directly if `.bin` shims misbehave on UNC paths.
+   - **Windows / NAS / SMB Note**: Prefer `next build && next start` (production server) over `next dev` (Watchpack fails on SMB/UNC network shares). On mapped network drives (`Z:\` -> UNC), global `.cmd` shims (`wpreplica-judge`, `wpreplica-state`, etc.) can fail or resolve incorrectly—invoke `node <WPREPLICA_DIR>/scripts/<script>.mjs` directly (e.g., `node scripts/judge-parity.mjs ...`).
 3. Ensure `SMTP_CAPTURE_MODE=local` is set for Phase 7 & 8 tests so zero live emails leave the machine.
 
 ## Step 2 — Run Quantitative Multi-Mode Parity Script (`wpreplica-judge`)
@@ -28,15 +28,19 @@ wpreplica-judge --mode auth --local "http://localhost:3000" \
   --test-email "user@example.test" --test-password "<pass>" \
   --phase 4 --verdict-out ".wpreplica/reports/phase-4-verdict.json"
 
-# Phase 5 & 9 — Visual Parity (clamps live overflow to vp.width, normalizes next/font, auto-dismisses cookie/preloader overlays via display:none)
+# Phase 5 & 9 — Visual Parity (clamps live overflow to vp.width, normalizes next/font, auto-dismisses cookie/preloader overlays incl. Jupiter .mk-body-loader-overlay/.mk-page-preloader via display:none)
 wpreplica-judge --mode visual \
   --live "https://example.com" --local "http://localhost:3000" \
   --route "/" --route "/about" \
   --out ".wpreplica/reports/phase-5" \
   --verdict-out ".wpreplica/reports/phase-5-verdict.json" \
-  --phase 5 --min-similarity 95
+  --phase 5 --min-similarity 95 \
+  --min-similarity-desktop 95 --min-similarity-tablet 93 --min-similarity-mobile 92
 
-# Phase 6 — SEO, 301 Redirects, Sitemap & Search QA
+# Phase 5 Batches — Consolidate passing batch reports into phase-5-verdict.json without re-running Playwright
+wpreplica-state aggregate-batches --phase 5 --out ".wpreplica/reports/phase-5-verdict.json"
+
+# Phase 6 — SEO, 301 Redirects (balanced mix: up to 70% explicit rules + synthetic /?page_id= / /?p=), Sitemap & Search QA
 wpreplica-judge --mode seo --local "http://localhost:3000" --live "https://example.com" \
   --redirects-file ".wpreplica/manifests/redirects.json" --routes ".wpreplica/manifests/routes.json" \
   --phase 6 --verdict-out ".wpreplica/reports/phase-6-verdict.json"
@@ -47,15 +51,25 @@ wpreplica-judge --mode forms --local "http://localhost:3000" \
   --smtp-capture-file ".wpreplica/tmp/mail-capture.jsonl" \
   --phase 7 --verdict-out ".wpreplica/reports/phase-7-verdict.json"
 
-# Phase 8 — Admin CRUD + Runtime Upload HTTP 200 Fetchability QA
+# Phase 8 — Admin CRUD + Runtime Upload HTTP 200 Fetchability QA (WooCommerce store)
 wpreplica-judge --mode admin --local "http://localhost:3000" \
   --admin-email "admin@example.test" --admin-password "<pass>" \
   --crud-path "/api/admin/products" --upload-path "/api/admin/upload" \
   --phase 8 --verdict-out ".wpreplica/reports/phase-8-verdict.json"
+
+# Phase 8 — Admin CRUD + Runtime Upload QA (CMS-only site WITHOUT WooCommerce)
+wpreplica-judge --mode admin --local "http://localhost:3000" \
+  --admin-email "admin@example.test" --admin-password "<pass>" \
+  --crud-path "/api/admin/posts" \
+  --create-payload-json '{"title":"WPReplica QA Post","slug":"wpreplica-qa-post","status":"draft","content":"QA check"}' \
+  --update-payload-json '{"title":"WPReplica QA Post Updated"}' \
+  --upload-path "/api/admin/upload" \
+  --phase 8 --verdict-out ".wpreplica/reports/phase-8-verdict.json"
 ```
 In `--mode visual`, the script produces:
 - Side-by-side full-page screenshots: `live-<slug>-<viewport>.png` (clamped to `vp.width` when the live WP site overflows horizontally, logging a `live-site-horizontal-overflow` warning instead of blocking a clean local clone), `local-<slug>-<viewport>.png`, and `diff-<slug>-<viewport>.png` across `desktop` (`1440×900`), `tablet` (`768×1024`), and `mobile` (`390×844`).
-- Detailed `metrics.json` and canonical `phase-<N>-verdict.json` with visual similarity %, `next/font`-normalized primary font parity verified against `document.fonts`, console/page errors, broken images (after font + lazy-image completion), HTTP `>= 400` & `requestfailed` errors, strict `0px` local horizontal overflow across all viewports, and in-viewport scroll-animation settlement checks.
+- Optional per-viewport similarity overrides (`--min-similarity-desktop`, `--min-similarity-tablet`, `--min-similarity-mobile`) that fall back to `--min-similarity` when omitted.
+- Detailed `metrics.json` and canonical `phase-<N>-verdict.json` with visual similarity %, `heightDeltaPx` (`summary.maxHeightDeltaPx` plus `vertical-shift-pixelmatch-drop` advisories when a small height delta explains a drop), automatic `live-site-broken-images` / `live-site-runtime-errors` warnings when the live site has errors and local is clean, `next/font`-normalized primary font parity verified against `document.fonts`, console/page errors, broken images (after font + lazy-image completion), HTTP `>= 400` & `requestfailed` errors, strict `0px` local horizontal overflow across all viewports, and in-viewport scroll-animation settlement checks.
 
 ## Step 3 — Run Interactive Browser Verification (Harness-Agnostic)
 

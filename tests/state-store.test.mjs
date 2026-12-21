@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   createInitialState,
   saveState,
@@ -12,8 +14,11 @@ import {
   updateBatchVerdict,
   recordJudgeVerdict,
   recordPhaseEvidence,
+  aggregatePhaseBatches,
   completePhase
 } from '../scripts/lib/state-store.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 test('enforces plan approval, strict Judge PASS gates, phase binding, 3-cycle lock, prototype safety, and secret rejection', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wpreplica-state-'));
@@ -152,6 +157,117 @@ test('supports recordPhaseEvidence and audited overrideReason when a proven live
     assert.equal(state.phases['5'].status, 'done');
     assert.equal(state.phases['5'].override.originalVerdict, 'FAIL');
     assert.match(state.phases['5'].override.reason, /Approved by user/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('saveState retries transient EPERM/EBUSY renames on Windows/SMB and cleans up temp files on failure', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wpreplica-state-retry-'));
+  const statePath = path.join(tmpDir, '.wpreplica', 'state.json');
+  try {
+    const state = createInitialState({ projectId: 'retry-demo', liveUrl: 'https://demo.example' });
+    assert.equal(state.schemaVersion, '1.1.0');
+
+    // Succeeds on 3rd attempt after EPERM + EBUSY
+    let attempts = 0;
+    const sleeps = [];
+    saveState(statePath, state, {
+      renameSync(src, dst) {
+        attempts += 1;
+        if (attempts === 1) { const e = new Error('locked'); e.code = 'EPERM'; throw e; }
+        if (attempts === 2) { const e = new Error('busy'); e.code = 'EBUSY'; throw e; }
+        fs.renameSync(src, dst);
+      },
+      sleepSync(ms) { sleeps.push(ms); }
+    });
+    assert.equal(attempts, 3);
+    assert.deepEqual(sleeps, [50, 100]);
+    assert.equal(loadState(statePath).schemaVersion, '1.1.0');
+
+    // Exhausts 5 attempts on persistent EBUSY and deletes temp file
+    let ebusyAttempts = 0;
+    assert.throws(() => saveState(statePath, state, {
+      renameSync() { ebusyAttempts += 1; const e = new Error('busy'); e.code = 'EBUSY'; throw e; },
+      sleepSync() {}
+    }), /busy/);
+    assert.equal(ebusyAttempts, 5);
+    const leftovers = fs.readdirSync(path.dirname(statePath)).filter((f) => f.includes('.tmp.'));
+    assert.equal(leftovers.length, 0);
+
+    // Non-transient error (ENOENT) fails immediately without retrying
+    let enoentAttempts = 0;
+    assert.throws(() => saveState(statePath, state, {
+      renameSync() { enoentAttempts += 1; const e = new Error('missing'); e.code = 'ENOENT'; throw e; },
+      sleepSync() {}
+    }), /missing/);
+    assert.equal(enoentAttempts, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('aggregatePhaseBatches, completePhase auto-consolidation, and CLI aggregate-batches work seamlessly', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wpreplica-state-agg-'));
+  const statePath = path.join(tmpDir, '.wpreplica', 'state.json');
+  const reportsDir = path.join(tmpDir, '.wpreplica', 'reports');
+  fs.mkdirSync(reportsDir, { recursive: true });
+  try {
+    const b1Report = path.join(reportsDir, 'phase-5-batch-1-verdict.json');
+    const b2Report = path.join(reportsDir, 'phase-5-batch-2-verdict.json');
+    fs.writeFileSync(b1Report, JSON.stringify({
+      phase: 5, batchId: 'batch-1', mode: 'visual', verdict: 'PASS',
+      summary: { routesChecked: 2, checksExecuted: 6, minVisualSimilarity: 96.2, requiredVisualSimilarity: 95, consoleErrors: 0, brokenAssets: 0, maxOverflowPx: 0, maxMobileOverflowPx: 0, maxHeightDeltaPx: 5 },
+      warnings: [{ type: 'live-site-horizontal-overflow', route: '/', viewport: 'desktop', liveSiteHorizontalOverflowPx: 40 }],
+      defects: []
+    }));
+    fs.writeFileSync(b2Report, JSON.stringify({
+      phase: 5, batchId: 'batch-2', mode: 'visual', verdict: 'PASS',
+      summary: { routesChecked: 1, checksExecuted: 3, minVisualSimilarity: 95.4, requiredVisualSimilarity: 95, consoleErrors: 0, brokenAssets: 0, maxOverflowPx: 0, maxMobileOverflowPx: 0, maxHeightDeltaPx: 14 },
+      warnings: [],
+      defects: []
+    }));
+
+    const state = createInitialState({ projectId: 'agg-demo', liveUrl: 'https://demo.example' });
+    state.planApproved = true;
+    startPhase(state, 5);
+    registerPhaseBatches(state, 5, [
+      { id: 'batch-1', routes: ['/', '/about'] },
+      { id: 'batch-2', routes: ['/contact'] }
+    ]);
+    updateBatchVerdict(state, 5, 'batch-1', { verdict: 'PASS', reportPath: '.wpreplica/reports/phase-5-batch-1-verdict.json' });
+    updateBatchVerdict(state, 5, 'batch-2', { verdict: 'PASS', reportPath: '.wpreplica/reports/phase-5-batch-2-verdict.json' });
+    saveState(statePath, state);
+
+    // CLI aggregate-batches produces consolidated report and updates state.json
+    const cliOut = path.join(reportsDir, 'phase-5-verdict.json');
+    const stdout = execFileSync(process.execPath, [
+      path.join(REPO_ROOT, 'scripts', 'state-cli.mjs'),
+      'aggregate-batches',
+      '--phase', '5',
+      '--out', cliOut,
+      '--state', statePath,
+      '--workspace', tmpDir
+    ], { encoding: 'utf8' });
+    const parsedOut = JSON.parse(stdout);
+    assert.equal(parsedOut.verdict, 'PASS');
+    assert.equal(parsedOut.batchesAggregated, 2);
+    assert.equal(parsedOut.checksExecuted, 9);
+
+    const writtenVerdict = JSON.parse(fs.readFileSync(cliOut, 'utf8'));
+    assert.equal(writtenVerdict.aggregatedFromBatches, true);
+    assert.equal(writtenVerdict.summary.minVisualSimilarity, 95.4);
+    assert.equal(writtenVerdict.summary.maxHeightDeltaPx, 14);
+    assert.equal(writtenVerdict.warnings.length, 1);
+
+    // Direct completePhase auto-consolidates when no phase-level verdictReport exists yet
+    const autoState = loadState(statePath);
+    autoState.phases['5'].verdictReport = null;
+    autoState.phases['5'].judgeVerdict = null;
+    completePhase(autoState, 5, { workspaceRoot: tmpDir });
+    assert.equal(autoState.phases['5'].status, 'done');
+    assert.equal(autoState.phases['5'].judgeVerdict, 'PASS');
+    assert.equal(autoState.schemaVersion, '1.1.0');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

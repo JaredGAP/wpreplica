@@ -6,14 +6,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { PNG } from 'pngjs';
 import {
+  DEFAULT_OVERLAY_SELECTORS,
   comparePngBuffers,
   evaluateParityRubric,
   normalizeFontToken,
   normalizePrimaryFont,
+  parseArgs,
   runAdminMode,
   runAuthMode,
   runFormsMode,
   runSeoMode,
+  selectRedirectsForSeoAudit,
   slugifyRoute
 } from '../scripts/judge-parity.mjs';
 
@@ -331,4 +334,139 @@ test('deterministic functional QA modes (auth, seo, forms, admin including runti
 test('slugifyRoute avoids collisions between /a-b and /a/b', () => {
   assert.equal(slugifyRoute('/'), 'home');
   assert.notEqual(slugifyRoute('/a-b'), slugifyRoute('/a/b'));
+});
+
+test('DEFAULT_OVERLAY_SELECTORS includes Jupiter preloaders and evaluateParityRubric reports live defects, per-viewport thresholds, and heightDeltaPx advisories', () => {
+  assert.ok(DEFAULT_OVERLAY_SELECTORS.includes('.mk-body-loader-overlay'));
+  assert.ok(DEFAULT_OVERLAY_SELECTORS.includes('.mk-page-preloader'));
+
+  const parsed = parseArgs([
+    'node', 'judge-parity.mjs',
+    '--mode', 'visual',
+    '--live', 'https://live.example',
+    '--local', 'http://localhost:3000',
+    '--min-similarity', '95',
+    '--min-similarity-desktop', '94',
+    '--min-similarity-tablet', '92',
+    '--min-similarity-mobile', '90'
+  ]);
+  assert.equal(parsed.minSimilarityDesktop, 94);
+  assert.equal(parsed.minSimilarityTablet, 92);
+  assert.equal(parsed.minSimilarityMobile, 90);
+
+  // Per-viewport thresholds pass clean local clone while emitting live-site warnings only when live is broken & local is clean
+  const passVerdict = evaluateParityRubric([
+    {
+      route: '/',
+      viewport: 'desktop',
+      similarityPercent: 94.5,
+      heightDeltaPx: 12,
+      liveAudit: {
+        brokenImages: ['https://live.example/404.jpg'],
+        consoleErrors: ['TypeError: live script boom'],
+        pageErrors: ['Uncaught ReferenceError: wp']
+      },
+      localAudit: { brokenImages: [], consoleErrors: [], pageErrors: [], horizontalOverflowPx: 0 }
+    },
+    {
+      route: '/',
+      viewport: 'tablet',
+      similarityPercent: 92.2,
+      heightDeltaPx: 8,
+      liveAudit: { brokenImages: ['https://live.example/still-broken.jpg'], consoleErrors: [] },
+      localAudit: { brokenImages: ['http://localhost:3000/also-broken.jpg'], consoleErrors: ['local err'], horizontalOverflowPx: 0 }
+    },
+    {
+      route: '/',
+      viewport: 'mobile',
+      similarityPercent: 90.5,
+      heightDeltaPx: 4,
+      liveAudit: { brokenImages: [], consoleErrors: [] },
+      localAudit: { brokenImages: [], consoleErrors: [], pageErrors: [], horizontalOverflowPx: 0 }
+    }
+  ], {
+    minSimilarity: 95,
+    minSimilarityByViewport: { desktop: 94, tablet: 92, mobile: 90 },
+    phase: 5
+  });
+
+  // Desktop passes (94.5 >= 94) with BOTH live warnings; tablet fails only on local errors (no live-site warnings because local also errored!)
+  const warningTypes = passVerdict.warnings.map((w) => w.type);
+  assert.equal(warningTypes.filter((t) => t === 'live-site-broken-images').length, 1);
+  assert.equal(warningTypes.filter((t) => t === 'live-site-runtime-errors').length, 1);
+  assert.equal(passVerdict.summary.liveSiteBrokenImagesWarningsCount, 1);
+  assert.equal(passVerdict.summary.liveSiteRuntimeErrorsWarningsCount, 1);
+  assert.equal(passVerdict.summary.maxHeightDeltaPx, 12);
+  assert.equal(passVerdict.defects.some((d) => d.category === 'visual-parity'), false);
+  assert.deepEqual(passVerdict.summary.requiredVisualSimilarityByViewport, { desktop: 94, tablet: 92, mobile: 90 });
+
+  // Vertical shift advisory emitted when similarity falls below viewport threshold with a small heightDeltaPx
+  const shiftVerdict = evaluateParityRubric([
+    {
+      route: '/services',
+      viewport: 'mobile',
+      similarityPercent: 86.4,
+      heightDeltaPx: 42,
+      liveAudit: { brokenImages: [], consoleErrors: [] },
+      localAudit: { brokenImages: [], consoleErrors: [], pageErrors: [], horizontalOverflowPx: 0 }
+    }
+  ], { minSimilarity: 95, minSimilarityMobile: 91, phase: 5 });
+  assert.equal(shiftVerdict.verdict, 'FAIL');
+  assert.equal(shiftVerdict.summary.verticalShiftWarningsCount, 1);
+  assert.ok(shiftVerdict.warnings.some((w) => w.type === 'vertical-shift-pixelmatch-drop' && w.heightDeltaPx === 42));
+  assert.ok(shiftVerdict.summary.advisories.some((a) => a.includes('42px')));
+
+  assert.throws(() => evaluateParityRubric([], { minSimilarity: 95, minSimilarityMobile: 120 }), RangeError);
+});
+
+test('selectRedirectsForSeoAudit returns a balanced 70/30 mix of explicit and synthetic redirects and runSeoMode reports counts', async () => {
+  const manyRedirects = [
+    ...Array.from({ length: 12 }, (_, i) => ({ from: `/old-biz-${i + 1}`, to: `/new-biz-${i + 1}`, status: 301, source: 'redirection-plugin' })),
+    ...Array.from({ length: 20 }, (_, i) => ({ from: `/?page_id=${i + 1}`, to: `/page-${i + 1}`, status: 301, source: 'wordpress-page' }))
+  ];
+  const selected = selectRedirectsForSeoAudit(manyRedirects, 10);
+  assert.equal(selected.length, 10);
+  assert.equal(selected.filter((r) => !r.from.startsWith('/?page_id=')).length, 7);
+  assert.equal(selected.filter((r) => r.from.startsWith('/?page_id=')).length, 3);
+
+  // Backfills unused synthetic quota with remaining explicit rules
+  const mostlyExplicit = [
+    ...Array.from({ length: 12 }, (_, i) => ({ from: `/old-${i + 1}`, to: `/new-${i + 1}`, status: 301 })),
+    { from: '/?p=1', to: '/post-1', status: 301 }
+  ];
+  const backfilled = selectRedirectsForSeoAudit(mostlyExplicit, 10);
+  assert.equal(backfilled.length, 10);
+  assert.equal(backfilled.filter((r) => !r.from.startsWith('/?p=')).length, 9);
+  assert.equal(backfilled.filter((r) => r.from.startsWith('/?p=')).length, 1);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wpreplica-seo-mix-'));
+  const redirFile = path.join(tmpDir, 'redirects.json');
+  fs.writeFileSync(redirFile, JSON.stringify(manyRedirects));
+  const { server, baseUrl } = await startMockServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/sitemap.xml') { res.writeHead(200); return res.end('<urlset></urlset>'); }
+    if (u.pathname === '/robots.txt') { res.writeHead(200); return res.end('User-agent: *\nAllow: /'); }
+    if (u.pathname.startsWith('/old-biz-')) {
+      const n = u.pathname.replace('/old-biz-', '');
+      res.writeHead(301, { Location: `/new-biz-${n}` });
+      return res.end();
+    }
+    if (u.pathname === '/' && u.search.startsWith('?page_id=')) {
+      const n = u.search.replace('?page_id=', '');
+      res.writeHead(301, { Location: `/page-${n}` });
+      return res.end();
+    }
+    if (u.pathname === '/') { res.writeHead(200); return res.end('<html><head><title>Home</title></head></html>'); }
+    res.writeHead(404); res.end();
+  });
+  try {
+    const seoRes = await runSeoMode({ localBase: baseUrl, routes: ['/'], redirectsFile: redirFile, maxRedirects: 10 });
+    assert.equal(seoRes.verdict, 'PASS');
+    assert.equal(seoRes.summary.redirectsSelected, 10);
+    assert.equal(seoRes.summary.explicitRedirectsTested, 7);
+    assert.equal(seoRes.summary.syntheticRedirectsTested, 3);
+  } finally {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

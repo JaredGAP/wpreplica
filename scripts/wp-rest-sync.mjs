@@ -11,8 +11,36 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { isMainEntrypoint, normalizeRouteList, requireFlagValue } from './lib/cli-utils.mjs';
+import { isMainEntrypoint, normalizeRouteList, parseStrictInt, requireFlagValue } from './lib/cli-utils.mjs';
 import { scrubSecrets, scrubString } from './lib/secret-scrubber.mjs';
+
+export function parseLocaleUrls(raw, existing = {}) {
+  const result = { ...existing };
+  for (const entry of String(raw || '').split(',')) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) {
+      throw new Error(`Invalid --locale-urls entry "${trimmed}" (expected <lang>=<url>)`);
+    }
+    const lang = trimmed.slice(0, eqIdx).trim().toLowerCase();
+    const rawUrl = trimmed.slice(eqIdx + 1).trim();
+    if (!/^[a-z0-9_-]+$/.test(lang)) {
+      throw new Error(`Invalid locale code "${lang}" in --locale-urls entry "${trimmed}"`);
+    }
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new Error(`Invalid URL "${rawUrl}" for locale "${lang}" in --locale-urls`);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`Unsupported protocol "${parsed.protocol}" for locale "${lang}" in --locale-urls (expected http or https)`);
+    }
+    result[lang] = parsed.toString().replace(/\/+$/, '');
+  }
+  return result;
+}
 
 export function parseArgs(argv) {
   const args = {
@@ -21,7 +49,11 @@ export function parseArgs(argv) {
     routes: [],
     langs: [],
     postTypes: [],
-    maxHeadRoutes: 60
+    maxHeadRoutes: 60,
+    timeoutMs: 45_000,
+    retries: 2,
+    concurrency: 1,
+    localeUrls: {}
   };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
@@ -33,6 +65,9 @@ export function parseArgs(argv) {
     else if (a === '--langs') {
       args.langs.push(...requireFlagValue(argv, i, a).split(',').map((s) => s.trim()).filter(Boolean));
       i += 1;
+    } else if (a === '--locale-urls') {
+      args.localeUrls = parseLocaleUrls(requireFlagValue(argv, i, a), args.localeUrls);
+      i += 1;
     } else if (a === '--post-types') {
       args.postTypes.push(...requireFlagValue(argv, i, a).split(',').map((s) => s.trim()).filter(Boolean));
       i += 1;
@@ -41,10 +76,104 @@ export function parseArgs(argv) {
       if (!Number.isFinite(n) || n < 0) throw new Error('--max-head-routes must be a non-negative integer');
       args.maxHeadRoutes = n;
       i += 1;
+    } else if (a === '--timeout-ms') {
+      args.timeoutMs = parseStrictInt(requireFlagValue(argv, i, a), '--timeout-ms', { min: 100, max: 600_000 });
+      i += 1;
+    } else if (a === '--retries') {
+      args.retries = parseStrictInt(requireFlagValue(argv, i, a), '--retries', { min: 0, max: 10 });
+      i += 1;
+    } else if (a === '--concurrency') {
+      args.concurrency = parseStrictInt(requireFlagValue(argv, i, a), '--concurrency', { min: 1, max: 16 });
+      i += 1;
     } else if (a === '--help' || a === '-h') { args.help = true; }
     else { throw new Error(`Unknown flag: ${a}`); }
   }
   return args;
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function fetchWithRetry(
+  url,
+  fetchOptions = {},
+  { timeoutMs = 45_000, retries = 2, baseDelayMs = 500, fetchImpl = fetch } = {}
+) {
+  const maxAttempts = Math.max(0, retries) + 1;
+  let lastError;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const res = await fetchImpl(url, {
+        ...fetchOptions,
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      const retryableStatus = res.status === 429 || (res.status >= 500 && res.status <= 599);
+      if (!retryableStatus || attempt === maxAttempts - 1) {
+        return res;
+      }
+      const retryAfterRaw = res.headers?.get?.('retry-after');
+      const retryAfterSec = retryAfterRaw && /^\d+(?:\.\d+)?$/.test(retryAfterRaw.trim())
+        ? Number.parseFloat(retryAfterRaw.trim())
+        : null;
+      await res.body?.cancel?.().catch(() => {});
+      const delay = retryAfterSec !== null
+        ? Math.min(30_000, Math.round(retryAfterSec * 1000))
+        : Math.min(30_000, baseDelayMs * (2 ** attempt));
+      if (delay > 0) await sleepMs(delay);
+    } catch (err) {
+      lastError = err;
+      if (attempt === maxAttempts - 1) throw err;
+      const delay = Math.min(30_000, baseDelayMs * (2 ** attempt));
+      if (delay > 0) await sleepMs(delay);
+    }
+  }
+  throw lastError;
+}
+
+export async function runWithConcurrency(items, concurrency, worker) {
+  const list = Array.from(items || []);
+  const limit = Math.max(1, Math.min(limitVal(concurrency), list.length || 1));
+  const results = new Array(list.length);
+  let nextIdx = 0;
+
+  async function pump() {
+    while (nextIdx < list.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      results[idx] = await worker(list[idx], idx);
+    }
+  }
+
+  const runners = Array.from({ length: limit }, () => pump());
+  await Promise.all(runners);
+  return results;
+}
+
+function limitVal(n) {
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1;
+}
+
+export function buildSyncTargets({ baseUrl, langs = [], localeUrls = {}, sqlTranslations = null }) {
+  const entries = Object.entries(localeUrls || {});
+  if (entries.length > 0) {
+    return entries.map(([lang, url]) => ({
+      lang,
+      baseUrl: String(url).replace(/\/+$/, ''),
+      useLangQueryParam: false
+    }));
+  }
+  const cleanBaseUrl = String(baseUrl || '').replace(/\/+$/, '');
+  const langsToQuery = Array.isArray(langs) && langs.length > 0
+    ? langs
+    : (Array.isArray(sqlTranslations?.languages) && sqlTranslations.languages.length > 0
+      ? sqlTranslations.languages.map((l) => l.slug || l).filter(Boolean)
+      : [null]);
+  return langsToQuery.map((lang) => ({
+    lang,
+    baseUrl: cleanBaseUrl,
+    useLangQueryParam: Boolean(lang)
+  }));
 }
 
 function decodeHtmlEntities(str) {
@@ -242,7 +371,7 @@ export function reconcileSqlAndRest(sqlItems, restItems, itemType = 'page') {
   };
 }
 
-async function fetchPaginatedWpRest(baseUrl, endpoint, { lang = null } = {}) {
+async function fetchPaginatedWpRest(baseUrl, endpoint, { lang = null, timeoutMs = 45_000, retries = 2 } = {}) {
   const items = [];
   let page = 1;
   let totalPages = 1;
@@ -252,10 +381,11 @@ async function fetchPaginatedWpRest(baseUrl, endpoint, { lang = null } = {}) {
     const sep = endpoint.includes('?') ? '&' : '?';
     const langParam = lang ? `&lang=${encodeURIComponent(lang)}` : '';
     const url = `${baseUrl}/wp-json/wp/v2/${endpoint}${sep}per_page=100&page=${page}${langParam}`;
-    const res = await fetch(url, {
-      headers: { Accept: 'application/json', 'User-Agent': 'WPReplica-RestSync/1.3 (read-only)' },
-      signal: AbortSignal.timeout(20_000)
-    });
+    const res = await fetchWithRetry(
+      url,
+      { headers: { Accept: 'application/json', 'User-Agent': 'WPReplica-RestSync/1.4 (read-only)' } },
+      { timeoutMs, retries }
+    );
     if (res.status === 400 || res.status === 404 || res.status === 401 || res.status === 403) {
       return { ok: false, status: res.status, items };
     }
@@ -283,42 +413,55 @@ function readJsonIfExists(filePath, fallback) {
 
 async function main() {
   const args = parseArgs(process.argv);
-  if (args.help || !args.url) {
+  const hasLocaleUrls = Object.keys(args.localeUrls).length > 0;
+  if (args.help || (!args.url && !hasLocaleUrls)) {
     console.log([
       'WPReplica Hybrid SQL + Live WP REST API & <head> SEO Reconciler (wpreplica-rest-sync)',
       '',
       'Usage:',
       '  wpreplica-rest-sync --url <https://site.com> [--sql-manifests .wpreplica/manifests]',
       '                      [--out .wpreplica/manifests] [--routes .wpreplica/manifests/routes.json]',
-      '                      [--langs es,en] [--post-types product,portfolio] [--max-head-routes 60]'
+      '                      [--langs es,en] [--locale-urls "es=https://site.es,en=https://site.co.uk"]',
+      '                      [--post-types product,portfolio] [--max-head-routes 60]',
+      '                      [--timeout-ms 45000] [--retries 2] [--concurrency 1]'
     ].join('\n'));
     process.exit(args.help ? 0 : 1);
   }
 
-  const baseUrl = args.url.replace(/\/+$/, '');
+  const baseUrl = (args.url || Object.values(args.localeUrls)[0]).replace(/\/+$/, '');
   const sqlPages = readJsonIfExists(path.join(args.sqlManifests, 'pages.json'), []);
   const sqlPosts = readJsonIfExists(path.join(args.sqlManifests, 'posts.json'), []);
   const sqlMedia = readJsonIfExists(path.join(args.sqlManifests, 'media-manifest.json'), { items: [] });
   const sqlRoutesRaw = readJsonIfExists(args.routesFile || path.join(args.sqlManifests, 'routes.json'), { routes: [] });
   const sqlTranslations = readJsonIfExists(path.join(args.sqlManifests, 'translations.json'), null);
 
-  // Determine languages to query (explicit --langs or auto-detected from SQL translations.json)
-  const langsToQuery = args.langs.length > 0
-    ? args.langs
-    : (Array.isArray(sqlTranslations?.languages) && sqlTranslations.languages.length > 0
-      ? sqlTranslations.languages.map((l) => l.slug || l).filter(Boolean)
-      : [null]);
+  const targets = buildSyncTargets({
+    baseUrl,
+    langs: args.langs,
+    localeUrls: args.localeUrls,
+    sqlTranslations
+  });
 
   const fetchCollectionAllLangs = async (endpoint) => {
     const byId = new Map();
     let anyOk = false;
     let lastStatus = null;
-    for (const lang of langsToQuery) {
-      const r = await fetchPaginatedWpRest(baseUrl, endpoint, { lang });
+    const responses = await runWithConcurrency(targets, args.concurrency, async (target) => {
+      const r = await fetchPaginatedWpRest(target.baseUrl, endpoint, {
+        lang: target.useLangQueryParam ? target.lang : null,
+        timeoutMs: args.timeoutMs,
+        retries: args.retries
+      });
+      return { target, r };
+    });
+    for (const { target, r } of responses) {
       lastStatus = r.status;
       if (r.ok) {
         anyOk = true;
-        for (const it of r.items) byId.set(it.id, it);
+        for (const it of r.items) {
+          const tagged = target.lang && !it.lang ? { ...it, lang: target.lang } : it;
+          byId.set(tagged.id, tagged);
+        }
       }
     }
     return { ok: anyOk, status: lastStatus, items: Array.from(byId.values()) };
@@ -347,24 +490,94 @@ async function main() {
     ...postsReconciled.items.map((p) => p.liveRoute || p.route).filter(Boolean)
   ]);
 
-  // Fetch live HTML <head> metadata for discovered routes (including discovering extra hreflang alternates)
-  const seoHeadLive = [];
-  const hreflangDiscovered = new Set();
-  for (const routePath of discoveredRoutes.slice(0, args.maxHeadRoutes)) {
-    try {
-      const res = await fetch(`${baseUrl}${routePath}`, {
-        headers: { Accept: 'text/html', 'User-Agent': 'WPReplica-RestSync/1.3 (read-only)' },
-        signal: AbortSignal.timeout(15_000)
-      });
-      if (!res.ok) continue;
-      const html = await res.text();
-      const meta = extractHeadMetadata(html, routePath);
-      seoHeadLive.push(meta);
-      for (const alt of meta.hreflang || []) {
-        if (alt.href) hreflangDiscovered.add(alt.href);
+  // Build <head> extraction tasks respecting multi-domain WPML localeUrls when configured
+  const headTasks = [];
+  const seenHeadKeys = new Set();
+  const pushHeadTask = (targetBaseUrl, routePath, locale = null) => {
+    const cleanBase = String(targetBaseUrl || baseUrl).replace(/\/+$/, '');
+    const cleanRoute = routePath.startsWith('/') ? routePath : `/${routePath}`;
+    const key = `${cleanBase}${cleanRoute}`;
+    if (seenHeadKeys.has(key)) return;
+    seenHeadKeys.add(key);
+    headTasks.push({ baseUrl: cleanBase, routePath: cleanRoute, locale });
+  };
+
+  if (hasLocaleUrls) {
+    const localeOriginMap = new Map();
+    for (const [lang, locUrl] of Object.entries(args.localeUrls)) {
+      pushHeadTask(locUrl, '/', lang);
+      try {
+        localeOriginMap.set(new URL(locUrl).origin, { lang, baseUrl: locUrl });
+      } catch { /* ignore */ }
+    }
+    const routeLocaleByPath = new Map();
+    for (const item of [...livePagesRes.items, ...livePostsRes.items]) {
+      let itemRoute = null;
+      let originMatch = null;
+      if (item.link) {
+        try {
+          const u = new URL(item.link);
+          itemRoute = `${u.pathname}${u.search}` || '/';
+          originMatch = localeOriginMap.get(u.origin) || null;
+        } catch { /* ignore */ }
       }
-    } catch {
-      // Non-fatal: record what succeeded
+      if (!originMatch && item.lang && args.localeUrls[String(item.lang).toLowerCase()]) {
+        const langKey = String(item.lang).toLowerCase();
+        originMatch = { lang: langKey, baseUrl: args.localeUrls[langKey] };
+      }
+      if (itemRoute && originMatch) {
+        pushHeadTask(originMatch.baseUrl, itemRoute, originMatch.lang);
+        routeLocaleByPath.set(itemRoute, originMatch);
+      }
+    }
+    for (const item of [...pagesReconciled.items, ...postsReconciled.items]) {
+      const r = item.liveRoute || item.route;
+      const langKey = String(item.lang || item.language || '').toLowerCase();
+      if (r && langKey && args.localeUrls[langKey]) {
+        pushHeadTask(args.localeUrls[langKey], r, langKey);
+        if (!routeLocaleByPath.has(r)) routeLocaleByPath.set(r, { lang: langKey, baseUrl: args.localeUrls[langKey] });
+      }
+    }
+    for (const routePath of discoveredRoutes) {
+      const match = routeLocaleByPath.get(routePath);
+      pushHeadTask(match ? match.baseUrl : baseUrl, routePath, match ? match.lang : null);
+    }
+  } else {
+    for (const routePath of discoveredRoutes) {
+      pushHeadTask(baseUrl, routePath, null);
+    }
+  }
+
+  // Fetch live HTML <head> metadata (including discovering extra hreflang alternates)
+  const hreflangDiscovered = new Set();
+  const headResults = await runWithConcurrency(
+    headTasks.slice(0, args.maxHeadRoutes),
+    args.concurrency,
+    async (task) => {
+      try {
+        const res = await fetchWithRetry(
+          `${task.baseUrl}${task.routePath}`,
+          { headers: { Accept: 'text/html', 'User-Agent': 'WPReplica-RestSync/1.4 (read-only)' } },
+          { timeoutMs: args.timeoutMs, retries: args.retries }
+        );
+        if (!res.ok) return null;
+        const html = await res.text();
+        const meta = extractHeadMetadata(html, task.routePath);
+        if (hasLocaleUrls) {
+          meta.baseUrl = scrubString(task.baseUrl);
+          if (task.locale) meta.locale = task.locale;
+        }
+        return meta;
+      } catch {
+        // Non-fatal: record what succeeded
+        return null;
+      }
+    }
+  );
+  const seoHeadLive = headResults.filter(Boolean);
+  for (const meta of seoHeadLive) {
+    for (const alt of meta.hreflang || []) {
+      if (alt.href) hreflangDiscovered.add(alt.href);
     }
   }
 
@@ -402,6 +615,10 @@ async function main() {
   const report = {
     syncedAt: new Date().toISOString(),
     baseUrl: scrubString(baseUrl),
+    timeoutMs: args.timeoutMs,
+    retries: args.retries,
+    concurrency: args.concurrency,
+    ...(hasLocaleUrls ? { localeUrls: args.localeUrls } : {}),
     restApiStatus: {
       pages: { ok: livePagesRes.ok, status: livePagesRes.status, count: livePagesRes.items.length },
       posts: { ok: livePostsRes.ok, status: livePostsRes.status, count: livePostsRes.items.length },

@@ -123,12 +123,20 @@ test('extracts real-world WP + WooCommerce HPOS + Gravity Forms + Redirection + 
   // Sparse active_plugins PHP array preserved
   assert.deepEqual(res.siteOptions.activePlugins, ['woocommerce/woocommerce.php', 'elementor/elementor.php']);
 
-  // Hierarchical page redirects fixed (NOT /blog/home!), drafts excluded, Redirection plugin imported
+  // Hierarchical page redirects fixed (NOT /blog/home!), drafts excluded, Redirection plugin imported FIRST (before /?page_id= / /?p=)
+  assert.equal(res.redirects[0].source, 'redirection-plugin');
+  assert.equal(res.redirects[0].from, '/old-promo');
+  const firstSyntheticIdx = res.redirects.findIndex((r) => r.from.startsWith('/?page_id=') || r.from.startsWith('/?p='));
+  assert.ok(firstSyntheticIdx > 0, 'Plugin redirects must precede synthetic /?page_id= and /?p= rules');
   assert.ok(res.redirects.some((r) => r.from === '/?p=100' && r.to === '/'));
   assert.ok(res.redirects.some((r) => r.from === '/?page_id=106' && r.to === '/company/team'));
   assert.ok(res.redirects.some((r) => r.from === '/?p=101' && r.to === '/blog/spring-collection-launch'));
   assert.ok(res.redirects.some((r) => r.from === '/old-promo' && r.to === '/product/aero-runner' && r.source === 'redirection-plugin'));
   assert.equal(res.redirects.some((r) => r.to.includes('secret-draft')), false);
+  // Missing optional plugin tables do not error and report detected: false
+  assert.equal(res.pluginExtras.revslider.detected, false);
+  assert.equal(res.pluginExtras.codeSnippets.detected, false);
+  assert.equal(res.pluginExtras.cookieYes.detected, false);
 
   // referencedThumbnails populated from page HTML for sync-media dedupe contract
   assert.deepEqual(res.media.referencedThumbnails, ['2025/03/hero-300x200.webp']);
@@ -277,4 +285,107 @@ INSERT INTO \`wp_postmeta\` VALUES
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('extracts AIOSEO v4+, RevSlider, active Code Snippets (scrubbed), CookieYes, and prioritizes Yoast/RankMath redirects ahead of /?page_id=', () => {
+  const extrasSql = `
+CREATE TABLE \`wp_options\` (option_id int, option_name varchar(191), option_value longtext, autoload varchar(20));
+CREATE TABLE \`wp_posts\` (
+  ID int, post_author int, post_date datetime, post_date_gmt datetime, post_content longtext,
+  post_title text, post_excerpt text, post_status varchar(20), comment_status varchar(20),
+  ping_status varchar(20), post_password varchar(255), post_name varchar(200), to_ping text,
+  pinged text, post_modified datetime, post_modified_gmt datetime, post_content_filtered longtext,
+  post_parent int, guid varchar(255), menu_order int, post_type varchar(20),
+  post_mime_type varchar(100), comment_count int
+);
+CREATE TABLE \`wp_aioseo_posts\` (
+  id int, post_id int, title text, description text, canonical_url text,
+  og_title text, og_description text, og_object_type varchar(64), og_image_url text,
+  og_image_custom_url text, \`schema\` longtext, schema_type varchar(64), schema_type_options longtext
+);
+CREATE TABLE \`wp_rank_math_redirections\` (
+  id int, sources longtext, url_to text, header_code int, status varchar(20)
+);
+CREATE TABLE \`wp_revslider_sliders\` (id int, title text, alias text, params longtext, settings longtext, type varchar(50));
+CREATE TABLE \`wp_revslider_slides\` (id int, slider_id int, slide_order int, params longtext, layers longtext, settings longtext);
+CREATE TABLE \`wp_revslider_css\` (id int, handle varchar(128), settings longtext, hover longtext, advanced longtext, params longtext);
+CREATE TABLE \`wp_snippets\` (id int, name text, description text, code longtext, tags text, scope varchar(32), priority int, active tinyint, modified datetime);
+CREATE TABLE \`wp_cky_banners\` (banner_id int, name text, slug text, status tinyint, settings longtext, contents longtext, banner_default tinyint, properties longtext);
+CREATE TABLE \`wp_cky_cookie_categories\` (category_id int, name text, slug text, description text, prior_consent tinyint, visibility tinyint, sell_personal_data tinyint, meta longtext);
+
+INSERT INTO \`wp_options\` VALUES
+(1, 'wpseo-premium-redirects-base', 'a:1:{i:0;a:3:{s:6:"origin";s:11:"/old-yoast/";s:3:"url";s:10:"/new-page/";s:4:"type";i:301;}}', 'no');
+
+INSERT INTO \`wp_posts\` VALUES
+(50, 1, '2026-01-01 10:00:00', '2026-01-01 10:00:00', '<p>Hello</p>', 'About', '', 'publish', 'closed', 'closed', '', 'about', '', '', '2026-01-01 10:00:00', '2026-01-01 10:00:00', '', 0, '', 0, 'page', '', 0);
+
+INSERT INTO \`wp_aioseo_posts\` VALUES
+(1, 50, 'About | AIOSEO', 'AIOSEO desc', 'https://example.test/about/', 'About OG', 'About OG desc', 'article', 'https://example.test/og.jpg', NULL, '{"@type":"AboutPage"}', 'WebPage', '{}'),
+(2, 999, 'Orphan AIOSEO', 'Orphan desc', 'https://example.test/orphan/', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+
+INSERT INTO \`wp_rank_math_redirections\` VALUES
+(1, 'a:1:{i:0;a:2:{s:7:"pattern";s:13:"/legacy-offer";s:10:"comparison";s:5:"exact";}}', '/offers', 301, 'active');
+
+INSERT INTO \`wp_revslider_sliders\` VALUES
+(1, 'Hero Slider', 'hero-slider', '{"layout":"fullwidth"}', '{"type":"hero"}', 'standard');
+INSERT INTO \`wp_revslider_slides\` VALUES
+(11, 1, 2, '{"bg":"https://example.test/wp-content/uploads/2026/01/slide2-800x400.jpg"}', '[]', '{}'),
+(10, 1, 1, '{"bg":"https://example.test/wp-content/uploads/2026/01/slide1.jpg"}', '[]', '{}');
+INSERT INTO \`wp_revslider_css\` VALUES
+(1, '.tp-caption.hero', '{"color":"#fff"}', '{}', '{}', '{}');
+
+INSERT INTO \`wp_snippets\` VALUES
+(1, 'Header Helper', 'Adds body class', 'define(\\'MY_API_KEY\\', \\'top-secret-value\\'); $cfg = [\\'password\\' => \\'hunter2\\'];', 'theme', 'front-end', 10, 1, '2026-01-02 00:00:00'),
+(2, 'Disabled Snippet', 'Should be skipped', 'echo 1;', 'misc', 'global', 10, 0, '2026-01-02 00:00:00');
+
+INSERT INTO \`wp_cky_banners\` VALUES
+(1, 'GDPR EU', 'gdpr-eu', 1, '{"layout":"box"}', '{"title":"Cookies"}', 1, '{"region":"eu"}');
+INSERT INTO \`wp_cky_cookie_categories\` VALUES
+(1, 'Necessary', 'necessary', 'Required cookies', 1, 1, 0, '{}');
+`;
+
+  const res = extractWordPressSql(extrasSql, { prefix: 'wp_' });
+
+  // Plugin redirects (Yoast + RankMath) come strictly before synthetic /?page_id= / /?p=
+  assert.equal(res.redirects[0].source, 'yoast-premium');
+  assert.equal(res.redirects[1].source, 'rank-math');
+  assert.equal(res.redirects[2].from, '/?page_id=50');
+  assert.equal(res.redirects[3].from, '/?p=50');
+
+  // AIOSEO merged into seo.json + orphan AIOSEO row captured
+  const aboutSeo = res.seo.find((s) => s.legacyWpId === 50);
+  assert.equal(aboutSeo.title, 'About | AIOSEO');
+  assert.equal(aboutSeo.description, 'AIOSEO desc');
+  assert.equal(aboutSeo.canonical, 'https://example.test/about/');
+  assert.equal(aboutSeo.ogTitle, 'About OG');
+  assert.equal(aboutSeo.ogImage, 'https://example.test/og.jpg');
+  assert.equal(aboutSeo.ogObjectType, 'article');
+  assert.deepEqual(aboutSeo.schema, { '@type': 'AboutPage' });
+  assert.ok(res.seo.some((s) => s.legacyWpId === 999 && s.source === 'aioseo'));
+
+  // RevSlider slides ordered by slide_order + CSS extracted + thumbnail ref captured
+  assert.equal(res.pluginExtras.revslider.detected, true);
+  assert.equal(res.pluginExtras.revslider.sliders.length, 1);
+  assert.deepEqual(res.pluginExtras.revslider.sliders[0].slides.map((s) => s.id), [10, 11]);
+  assert.equal(res.pluginExtras.revslider.css[0].handle, '.tp-caption.hero');
+  assert.ok(res.media.referencedThumbnails.includes('2026/01/slide2-800x400.jpg'));
+
+  // Active Code Snippets only + hardcoded secrets scrubbed
+  assert.equal(res.pluginExtras.codeSnippets.detected, true);
+  assert.equal(res.pluginExtras.codeSnippets.totalInTable, 2);
+  assert.equal(res.pluginExtras.codeSnippets.activeCount, 1);
+  assert.equal(res.pluginExtras.codeSnippets.activeSnippets[0].name, 'Header Helper');
+  assert.equal(res.pluginExtras.codeSnippets.activeSnippets[0].code.includes('top-secret-value'), false);
+  assert.equal(res.pluginExtras.codeSnippets.activeSnippets[0].code.includes('hunter2'), false);
+  assert.match(res.pluginExtras.codeSnippets.activeSnippets[0].code, /\[REDACTED\]/);
+
+  // CookieYes banners & categories extracted
+  assert.equal(res.pluginExtras.cookieYes.detected, true);
+  assert.equal(res.pluginExtras.cookieYes.banners[0].slug, 'gdpr-eu');
+  assert.equal(res.pluginExtras.cookieYes.categories[0].slug, 'necessary');
+  assert.equal(res.stats.counts.aioseoEntries, 2);
+  assert.equal(res.stats.counts.revSliders, 1);
+  assert.equal(res.stats.counts.activeCodeSnippets, 1);
+  assert.equal(res.stats.counts.cookieYesBanners, 1);
+  assert.equal(res.stats.counts.cookieYesCategories, 1);
 });

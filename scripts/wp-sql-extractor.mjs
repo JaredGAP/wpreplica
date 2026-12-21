@@ -13,7 +13,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { isMainEntrypoint, requireFlagValue } from './lib/cli-utils.mjs';
 import { tryPhpUnserialize } from './lib/php-unserialize.mjs';
-import { scrubSecrets } from './lib/secret-scrubber.mjs';
+import { scrubSecrets, scrubString } from './lib/secret-scrubber.mjs';
 
 const DEFAULT_TABLE_COLUMNS = {
   posts: [
@@ -76,6 +76,32 @@ const DEFAULT_TABLE_COLUMNS = {
   ],
   icl_translations: [
     'translation_id', 'element_type', 'element_id', 'trid', 'language_code', 'source_language_code'
+  ],
+  rank_math_redirections: ['id', 'sources', 'url_to', 'header_code', 'status'],
+  aioseo_posts: [
+    'id', 'post_id', 'title', 'description', 'keywords', 'keyphrases', 'page_analysis',
+    'primary_term', 'canonical_url', 'og_title', 'og_description', 'og_object_type',
+    'og_image_type', 'og_image_url', 'og_image_width', 'og_image_height',
+    'og_image_custom_url', 'og_image_custom_fields', 'og_video', 'og_custom_url',
+    'og_article_section', 'og_article_tags', 'twitter_use_og', 'twitter_card',
+    'twitter_image_type', 'twitter_image_url', 'twitter_image_custom_url',
+    'twitter_image_custom_fields', 'twitter_title', 'twitter_description',
+    'seo_score', 'schema', 'schema_type', 'schema_type_options'
+  ],
+  revslider_sliders: ['id', 'title', 'alias', 'params', 'settings', 'type'],
+  revslider_slides: ['id', 'slider_id', 'slide_order', 'params', 'layers', 'settings'],
+  revslider_css: ['id', 'handle', 'settings', 'hover', 'advanced', 'params'],
+  snippets: [
+    'id', 'name', 'description', 'code', 'tags', 'scope', 'priority',
+    'active', 'modified', 'revision', 'cloud_id'
+  ],
+  cky_banners: [
+    'banner_id', 'name', 'slug', 'status', 'settings', 'contents',
+    'banner_default', 'properties', 'date_created', 'date_modified'
+  ],
+  cky_cookie_categories: [
+    'category_id', 'name', 'slug', 'description', 'prior_consent',
+    'visibility', 'sell_personal_data', 'meta', 'date_created', 'date_modified'
   ]
 };
 
@@ -113,6 +139,34 @@ function parseOptionalNumber(val) {
   if (s === null || s === undefined || s === '') return null;
   const n = Number(s);
   return Number.isFinite(n) ? n : null;
+}
+
+function parseJsonOrPhp(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val !== 'string') return val;
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      /* fall through to PHP unserialize */
+    }
+  }
+  return tryPhpUnserialize(trimmed);
+}
+
+function scrubSnippetCode(code) {
+  if (typeof code !== 'string') return '';
+  return scrubString(code)
+    .replace(
+      /(define\s*\(\s*['"][A-Z0-9_]*(?:PASS(?:WORD)?|SECRET|KEY|TOKEN)[A-Z0-9_]*['"]\s*,\s*)(['"])(?:\\.|(?!\2)[^\\])*\2/gi,
+      '$1$2[REDACTED]$2'
+    )
+    .replace(
+      /(['"](?:password|passwd|pwd|secret|api_?key|access_?key|private_?key|token)['"]\s*=>\s*)(['"])(?:\\.|(?!\2)[^\\])*\2/gi,
+      '$1$2[REDACTED]$2'
+    );
 }
 
 /**
@@ -756,6 +810,14 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
   const referencedThumbnails = new Set();
   const cssAssetMap = new Map();
 
+  // Index All in One SEO v4+ rows by post_id (optional table)
+  const aioseoByPostId = new Map();
+  for (const row of tables.aioseo_posts || []) {
+    const pid = parseOptionalNumber(row.post_id);
+    if (pid !== null) aioseoByPostId.set(pid, row);
+  }
+  const seenSeoPostIds = new Set();
+
   // Scan external builder / theme CSS directories if provided (`--css-dir`)
   if (Array.isArray(cssDirs) && cssDirs.length > 0) {
     const scanned = scanCssDirectoriesForAssets(cssDirs);
@@ -789,21 +851,32 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
       }
     }
 
-    // Collect Yoast / RankMath SEO metadata
+    // Collect Yoast / RankMath / All in One SEO v4+ metadata
+    const aio = aioseoByPostId.get(Number(p.ID)) || null;
+    const aioSchema = aio
+      ? (parseJsonOrPhp(aio.schema) || (aio.schema_type ? { type: aio.schema_type, options: parseJsonOrPhp(aio.schema_type_options) } : null))
+      : null;
     const seoEntry = {
       legacyWpId: p.ID,
       postType: p.post_type,
       status: p.post_status,
       slug: p.post_name,
-      title: firstScalar(meta._yoast_wpseo_title) || firstScalar(meta.rank_math_title) || null,
-      description: firstScalar(meta._yoast_wpseo_metadesc) || firstScalar(meta.rank_math_description) || null,
-      canonical: firstScalar(meta._yoast_wpseo_canonical) || firstScalar(meta.rank_math_canonical_url) || null,
-      ogTitle: firstScalar(meta['_yoast_wpseo_opengraph-title']) || firstScalar(meta.rank_math_facebook_title) || null,
-      ogDescription: firstScalar(meta['_yoast_wpseo_opengraph-description']) || firstScalar(meta.rank_math_facebook_description) || null,
-      ogImage: firstScalar(meta['_yoast_wpseo_opengraph-image']) || firstScalar(meta.rank_math_facebook_image) || null
+      title: firstScalar(meta._yoast_wpseo_title) || firstScalar(meta.rank_math_title) || aio?.title || null,
+      description: firstScalar(meta._yoast_wpseo_metadesc) || firstScalar(meta.rank_math_description) || aio?.description || null,
+      canonical: firstScalar(meta._yoast_wpseo_canonical) || firstScalar(meta.rank_math_canonical_url) || aio?.canonical_url || null,
+      ogTitle: firstScalar(meta['_yoast_wpseo_opengraph-title']) || firstScalar(meta.rank_math_facebook_title) || aio?.og_title || null,
+      ogDescription: firstScalar(meta['_yoast_wpseo_opengraph-description']) || firstScalar(meta.rank_math_facebook_description) || aio?.og_description || null,
+      ogImage: firstScalar(meta['_yoast_wpseo_opengraph-image']) || firstScalar(meta.rank_math_facebook_image) || aio?.og_image_custom_url || aio?.og_image_url || null,
+      ...(aio?.og_object_type ? { ogObjectType: aio.og_object_type } : {}),
+      ...(aioSchema ? { schema: aioSchema } : {})
     };
-    if (Object.values(seoEntry).slice(4).some(Boolean)) {
+    if ([
+      seoEntry.title, seoEntry.description, seoEntry.canonical,
+      seoEntry.ogTitle, seoEntry.ogDescription, seoEntry.ogImage,
+      seoEntry.schema
+    ].some(Boolean)) {
       seo.push(seoEntry);
+      seenSeoPostIds.add(Number(p.ID));
     }
 
     if (p.post_type === 'attachment') {
@@ -1447,18 +1520,140 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     activePlugins
   });
 
-  const redirects = [];
-  for (const pg of pages) {
-    if (pg.status !== 'publish' || !cleanSlug(pg.slug)) continue;
-    const targetPath = pg.route;
-    redirects.push({ from: `/?page_id=${pg.legacyWpId}`, to: targetPath, status: 301, source: 'wordpress-page' });
-    redirects.push({ from: `/?p=${pg.legacyWpId}`, to: targetPath, status: 301, source: 'wordpress-page' });
+  // Include orphan AIOSEO rows whose post wasn't present in wp_posts
+  for (const [postId, aio] of aioseoByPostId.entries()) {
+    if (seenSeoPostIds.has(postId)) continue;
+    const aioSchema = parseJsonOrPhp(aio.schema) || (aio.schema_type ? { type: aio.schema_type, options: parseJsonOrPhp(aio.schema_type_options) } : null);
+    const entry = {
+      legacyWpId: postId,
+      postType: null,
+      status: null,
+      slug: null,
+      source: 'aioseo',
+      title: aio.title || null,
+      description: aio.description || null,
+      canonical: aio.canonical_url || null,
+      ogTitle: aio.og_title || null,
+      ogDescription: aio.og_description || null,
+      ogImage: aio.og_image_custom_url || aio.og_image_url || null,
+      ...(aio.og_object_type ? { ogObjectType: aio.og_object_type } : {}),
+      ...(aioSchema ? { schema: aioSchema } : {})
+    };
+    if ([
+      entry.title, entry.description, entry.canonical,
+      entry.ogTitle, entry.ogDescription, entry.ogImage,
+      entry.schema
+    ].some(Boolean)) {
+      seo.push(entry);
+    }
   }
-  for (const post of posts) {
-    const slug = cleanSlug(post.slug);
-    if (post.status !== 'publish' || !slug || !post.route) continue;
-    redirects.push({ from: `/?p=${post.legacyWpId}`, to: post.route, status: 301, source: 'wordpress-post' });
+
+  // Optional Plugin Extras: Slider Revolution, active Code Snippets, and CookieYes
+  const revSlidesBySlider = new Map();
+  for (const slide of tables.revslider_slides || []) {
+    if (typeof slide.params === 'string') collectThumbnailRefs(slide.params, referencedThumbnails);
+    if (typeof slide.layers === 'string') collectThumbnailRefs(slide.layers, referencedThumbnails);
+    if (typeof slide.settings === 'string') collectThumbnailRefs(slide.settings, referencedThumbnails);
+    const sid = Number(slide.slider_id);
+    if (!revSlidesBySlider.has(sid)) revSlidesBySlider.set(sid, []);
+    revSlidesBySlider.get(sid).push({
+      id: slide.id,
+      sliderId: slide.slider_id,
+      slideOrder: parseOptionalNumber(slide.slide_order) ?? 0,
+      params: parseJsonOrPhp(slide.params),
+      layers: parseJsonOrPhp(slide.layers),
+      settings: parseJsonOrPhp(slide.settings)
+    });
   }
+  for (const arr of revSlidesBySlider.values()) {
+    arr.sort((a, b) => a.slideOrder - b.slideOrder);
+  }
+  const revSliders = (tables.revslider_sliders || []).map((sl) => {
+    if (typeof sl.params === 'string') collectThumbnailRefs(sl.params, referencedThumbnails);
+    if (typeof sl.settings === 'string') collectThumbnailRefs(sl.settings, referencedThumbnails);
+    return {
+      id: sl.id,
+      title: sl.title || '',
+      alias: sl.alias || '',
+      type: sl.type || null,
+      params: parseJsonOrPhp(sl.params),
+      settings: parseJsonOrPhp(sl.settings),
+      slides: revSlidesBySlider.get(Number(sl.id)) || []
+    };
+  });
+  const revSliderCss = (tables.revslider_css || []).map((cssRow) => ({
+    id: cssRow.id,
+    handle: cssRow.handle || '',
+    settings: parseJsonOrPhp(cssRow.settings),
+    hover: parseJsonOrPhp(cssRow.hover),
+    advanced: parseJsonOrPhp(cssRow.advanced),
+    params: parseJsonOrPhp(cssRow.params)
+  }));
+  const revsliderDetected = Boolean(
+    (tables.revslider_sliders && tables.revslider_sliders.length > 0) ||
+    (tables.revslider_slides && tables.revslider_slides.length > 0) ||
+    (tables.revslider_css && tables.revslider_css.length > 0)
+  );
+
+  const rawSnippets = tables.snippets || [];
+  const activeSnippets = rawSnippets
+    .filter((row) => Number(row.active) === 1 || row.active === true || row.active === '1')
+    .map((row) => ({
+      id: row.id,
+      name: row.name || '',
+      description: row.description || '',
+      scope: row.scope || 'global',
+      priority: parseOptionalNumber(row.priority) ?? 10,
+      tags: row.tags || '',
+      active: true,
+      modified: row.modified || null,
+      code: scrubSnippetCode(row.code || '')
+    }));
+
+  const ckyBanners = (tables.cky_banners || []).map((b) => ({
+    bannerId: b.banner_id,
+    name: b.name || '',
+    slug: b.slug || '',
+    status: b.status || null,
+    isDefault: Number(b.banner_default) === 1 || b.banner_default === true || b.banner_default === '1',
+    settings: parseJsonOrPhp(b.settings),
+    contents: parseJsonOrPhp(b.contents),
+    properties: parseJsonOrPhp(b.properties)
+  }));
+  const ckyCategories = (tables.cky_cookie_categories || []).map((c) => ({
+    categoryId: c.category_id,
+    name: c.name || '',
+    slug: c.slug || '',
+    description: c.description || '',
+    priorConsent: Number(c.prior_consent) === 1 || c.prior_consent === true || c.prior_consent === '1',
+    visibility: Number(c.visibility) === 1 || c.visibility === true || c.visibility === '1',
+    sellPersonalData: Number(c.sell_personal_data) === 1 || c.sell_personal_data === true || c.sell_personal_data === '1',
+    meta: parseJsonOrPhp(c.meta)
+  }));
+  const cookieYesDetected = ckyBanners.length > 0 || ckyCategories.length > 0;
+
+  const pluginExtras = scrubSecrets({
+    revslider: {
+      detected: revsliderDetected,
+      sliders: revSliders,
+      css: revSliderCss
+    },
+    codeSnippets: {
+      detected: rawSnippets.length > 0,
+      totalInTable: rawSnippets.length,
+      activeCount: activeSnippets.length,
+      activeSnippets
+    },
+    cookieYes: {
+      detected: cookieYesDetected,
+      banners: ckyBanners,
+      categories: ckyCategories
+    }
+  });
+
+  // Redirects: emit explicit plugin rules FIRST (Redirection, Yoast Premium, RankMath),
+  // then synthetic /?page_id= and /?p= fallback redirects so limited SEO audits test real rules first.
+  const pluginRedirects = [];
   for (const redir of tables.redirection_items || []) {
     if (redir.status !== 'enabled') continue;
     const rawTarget = tryPhpUnserialize(redir.action_data);
@@ -1466,7 +1661,7 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
       ? rawTarget
       : (rawTarget && typeof rawTarget === 'object' ? rawTarget.url || rawTarget.url_from || null : null);
     if (!targetUrl && redir.action_type === 'url') continue;
-    redirects.push({
+    pluginRedirects.push({
       from: redir.url,
       to: targetUrl,
       actionType: redir.action_type || 'url',
@@ -1475,6 +1670,50 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
       source: 'redirection-plugin'
     });
   }
+  const yoastRedirects = optionsMap['wpseo-premium-redirects-base'];
+  if (Array.isArray(yoastRedirects)) {
+    for (const yr of yoastRedirects) {
+      if (!yr || !yr.origin || !yr.url) continue;
+      pluginRedirects.push({
+        from: yr.origin,
+        to: yr.url,
+        actionType: 'url',
+        status: Number(yr.type) || 301,
+        regex: yr.format === 'regex',
+        source: 'yoast-premium'
+      });
+    }
+  }
+  for (const rm of tables.rank_math_redirections || []) {
+    if (rm.status !== 'active' || !rm.url_to) continue;
+    const sources = parseJsonOrPhp(rm.sources);
+    if (!Array.isArray(sources)) continue;
+    for (const src of sources) {
+      if (!src || !src.pattern) continue;
+      pluginRedirects.push({
+        from: src.pattern,
+        to: rm.url_to,
+        actionType: 'url',
+        status: Number(rm.header_code) || 301,
+        regex: src.comparison === 'regex',
+        source: 'rank-math'
+      });
+    }
+  }
+
+  const syntheticRedirects = [];
+  for (const pg of pages) {
+    if (pg.status !== 'publish' || !cleanSlug(pg.slug)) continue;
+    const targetPath = pg.route;
+    syntheticRedirects.push({ from: `/?page_id=${pg.legacyWpId}`, to: targetPath, status: 301, source: 'wordpress-page' });
+    syntheticRedirects.push({ from: `/?p=${pg.legacyWpId}`, to: targetPath, status: 301, source: 'wordpress-page' });
+  }
+  for (const post of posts) {
+    const slug = cleanSlug(post.slug);
+    if (post.status !== 'publish' || !slug || !post.route) continue;
+    syntheticRedirects.push({ from: `/?p=${post.legacyWpId}`, to: post.route, status: 301, source: 'wordpress-post' });
+  }
+  const redirects = [...pluginRedirects, ...syntheticRedirects];
 
   // Generate routes.json automatically for blueprint, motion-token-extractor & judge-parity
   const routeSet = new Set(['/']);
@@ -1528,6 +1767,12 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
       comments: comments.length,
       productReviews: productReviews.length,
       seoEntries: seo.length,
+      aioseoEntries: aioseoByPostId.size,
+      revSliders: revSliders.length,
+      revSlides: (tables.revslider_slides || []).length,
+      activeCodeSnippets: activeSnippets.length,
+      cookieYesBanners: ckyBanners.length,
+      cookieYesCategories: ckyCategories.length,
       redirects: redirects.length,
       menus: (taxonomies.nav_menu || []).length,
       menuItems: navMenuItems.length,
@@ -1572,6 +1817,7 @@ export function extractWordPressSql(sqlText, { prefix = 'wp_', includePasswordHa
     smtp,
     woocommerce,
     seo: scrubSecrets(seo),
+    pluginExtras,
     redirects: scrubSecrets(redirects),
     routes,
     translations,
@@ -1638,6 +1884,13 @@ async function main() {
     'site-options.json': extracted.siteOptions,
     'extraction-stats.json': extracted.stats
   };
+  if (
+    extracted.pluginExtras?.revslider?.detected ||
+    extracted.pluginExtras?.codeSnippets?.detected ||
+    extracted.pluginExtras?.cookieYes?.detected
+  ) {
+    fileMap['plugin-extras.json'] = extracted.pluginExtras;
+  }
 
   for (const [filename, payload] of Object.entries(fileMap)) {
     const mode = filename === 'users.json' && args.includePasswordHashes ? 0o600 : undefined;

@@ -85,11 +85,19 @@ wpreplica-ftp pull-dir \
   --dest .wpreplica/source/elementor-css
 
 # Resumable, sibling-aware deduplicated media download + root media (/*.mp4, *.pdf)
+# Pass --max-file-mb <N> to skip giant binaries (logged to .wpreplica/manifests/heavy-media-skipped.json with S3/R2/static-volume guidance)
 wpreplica-ftp sync-media \
   --env .wpreplica/.env.local \
   --manifest .wpreplica/manifests/media-manifest.json \
   --dest .wpreplica/source/uploads \
-  --dedupe-thumbnails --include-root-media
+  --dedupe-thumbnails --include-root-media --max-file-mb 50
 ```
 2. If any custom PHP page template (`page-*.php`, e.g., `page-about.php`) hardcodes assets from another theme (`wp-content/themes/<other-theme>/assets/`), pull that specific asset folder read-only via `wpreplica-ftp pull-dir`.
-3. Whenever the only available SQL dump on `localhost`-only shared hosting is older than the live site, run `wpreplica-rest-sync --url <liveUrl> --sql-manifests .wpreplica/manifests --out .wpreplica/manifests` to reconcile live public pages/posts/media and `<head>` SEO/hreflang/JSON-LD while keeping private SQL data (users, forms, redirects, SMTP) intact.
+3. Whenever the only available SQL dump on `localhost`-only shared hosting is older than the live site, run `wpreplica-rest-sync` to reconcile live public pages/posts/media and `<head>` SEO/hreflang/JSON-LD while keeping private SQL data (users, forms, redirects, SMTP) intact. For slow Plesk/cPanel shared hosting or **WPML multi-domain** setups (`.es`/`.co.uk`/`.de`), configure resilience flags and `--locale-urls` so each domain is synced directly without redundant `?lang=` queries against the primary host:
+```bash
+wpreplica-rest-sync \
+  --url "https://www.example.es" \
+  --locale-urls "es=https://www.example.es,en=https://www.example.co.uk,de=https://www.example.de" \
+  --timeout-ms 45000 --retries 2 --concurrency 1 \
+  --sql-manifests .wpreplica/manifests --out .wpreplica/manifests
+```

@@ -58,3 +58,14 @@ SMTP_CAPTURE_MODE=local
 5. **Safe QA Capture Mode**:
    - When `SMTP_CAPTURE_MODE=local`, write every outgoing email envelope (to, from, replyTo, subject, html, text, attachments) to `.wpreplica/tmp/mail-capture.jsonl` (or forward to local Mailpit `localhost:1025`) instead of external SMTP.
    - `wpreplica-judge` inspects the captured email payload during Judge Gate #4 to verify 100% delivery accuracy with zero real-world spam.
+6. **EU / GDPR Mandatory `[acceptance]` Checkboxes**:
+   - Contact Form 7 and European corporate forms frequently require a privacy/GDPR consent checkbox (`[acceptance]`, `privacyAccepted`, `rgpd`, etc.). The default payload in `wpreplica-judge --mode forms` omits that field and will legitimately receive HTTP `400`/`422`.
+   - Always pass `--valid-payload-json` including the acceptance checkbox when running Judge Gate #4 (or allow omitting it only on dedicated programmatic test endpoints when appropriate):
+   ```bash
+   wpreplica-judge --mode forms --local "http://localhost:3000" \
+     --form-path "/api/forms/contact" \
+     --valid-payload-json '{"name":"WPReplica QA","email":"qa@example.test","message":"Phase 7 check","acceptance":true}' \
+     --honeypot-field "website" \
+     --smtp-capture-file ".wpreplica/tmp/mail-capture.jsonl" \
+     --phase 7 --verdict-out ".wpreplica/reports/phase-7-verdict.json"
+   ```

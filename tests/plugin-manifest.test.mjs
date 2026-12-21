@@ -33,8 +33,11 @@ test('all multi-harness manifests (plugin.json, .claude-plugin, gemini-extension
   assert.equal(geminiExt.name, 'wpreplica');
   assert.ok(fs.existsSync(path.join(REPO_ROOT, geminiExt.contextFileName)));
 
-  // 4. package.json bin entries all exist
+  // 4. package.json bin entries all exist and all manifests share identical version
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  assert.equal(manifest.version, pkg.version, 'plugin.json version must match package.json');
+  assert.equal(claudeManifest.version, pkg.version, '.claude-plugin/plugin.json version must match package.json');
+  assert.equal(geminiExt.version, pkg.version, 'gemini-extension.json version must match package.json');
   for (const [binName, relPath] of Object.entries(pkg.bin)) {
     assert.ok(fs.existsSync(path.join(REPO_ROOT, relPath)), `Missing bin target for ${binName}: ${relPath}`);
   }

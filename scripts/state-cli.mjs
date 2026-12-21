@@ -16,6 +16,7 @@ import {
   updateBatchVerdict,
   recordJudgeVerdict,
   recordPhaseEvidence,
+  aggregatePhaseBatches,
   completePhase
 } from './lib/state-store.mjs';
 
@@ -37,6 +38,7 @@ function parseArgs(argv) {
     else if (a === '--phase') { args.phase = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--verdict') { args.verdict = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--report') { args.reportPath = requireFlagValue(argv, i, a); i += 1; }
+    else if (a === '--out') { args.out = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--batch') { args.batchId = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--batches-json') { args.batchesJson = requireFlagValue(argv, i, a); i += 1; }
     else if (a === '--capabilities-json') { args.capabilitiesJson = requireFlagValue(argv, i, a); i += 1; }
@@ -84,8 +86,9 @@ function main() {
       '  start-phase     --phase <0-9> [--reset-escalation] [--override-reason "<reason>"]',
       '  set-batches     --phase <0-9> --batches-json \'[{"id":"batch-1","routes":["/"]}]\'',
       '  record-evidence --phase <0-9> --label <name> [--report <path>] [--note "<text>"] [--metrics-json \'{...}\']',
-      '  record-verdict  --phase <4-9> --verdict <PASS|FAIL> --report <path> [--batch <id>] [--reset-escalation] [--override-reason "<reason>"]',
-      '  complete-phase  --phase <0-9> [--workspace <dir>] [--override-reason "<documented live-site defect rationale>"] [--state .wpreplica/state.json]'
+      '  record-verdict     --phase <4-9> --verdict <PASS|FAIL> --report <path> [--batch <id>] [--reset-escalation] [--override-reason "<reason>"]',
+      '  aggregate-batches  --phase <4-9> [--out .wpreplica/reports/phase-<N>-verdict.json] [--workspace <dir>] [--state .wpreplica/state.json]',
+      '  complete-phase     --phase <0-9> [--workspace <dir>] [--override-reason "<documented live-site defect rationale>"] [--state .wpreplica/state.json]'
     ].join('\n'));
     process.exit(0);
   }
@@ -188,6 +191,19 @@ function main() {
     }
     saveState(statePath, state);
     console.log(JSON.stringify({ phase: Number(args.phase), batch: args.batchId || null, verdict: args.verdict, stateStatus: state.status }, null, 2));
+    return;
+  }
+
+  if (args.command === 'aggregate-batches') {
+    const res = aggregatePhaseBatches(state, args.phase, { workspaceRoot, outPath: args.out || null });
+    saveState(statePath, state);
+    console.log(JSON.stringify({
+      phase: Number(args.phase),
+      verdict: res.report.verdict,
+      reportPath: res.storedReportPath,
+      batchesAggregated: res.report.summary.batchesAggregated,
+      checksExecuted: res.report.summary.checksExecuted
+    }, null, 2));
     return;
   }
 
